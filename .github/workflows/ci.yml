@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libx11-dev libxtst-dev libxrandr-dev libxext-dev libxcomposite-dev \
+            libjson-c-dev libpng-dev libjpeg-dev \
+            xvfb xserver-xephyr x11-utils x11-xserver-utils metacity dbus-x11
+
+      - name: Build release
+        run: make -j"$(nproc)"
+
+      - name: Run test suite
+        run: xvfb-run -a -s "-screen 0 1280x800x24" make test
+
+      - name: Smoke test CLI
+        run: |
+          ./build/release/fossdive --version
+          ./build/release/fossdive --help > /dev/null
