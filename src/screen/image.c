@@ -184,7 +184,6 @@ static void png_warning_handler(png_structp png_ptr, png_const_charp message)
 
 static int encode_png(FILE *fp, const sd_image_t *image, int compression, sd_error_t *err)
 {
-    int level = compression < 0 ? 0 : (compression > 9 ? 9 : compression);
     sd_png_error_t *ctx = sd_calloc(1, sizeof(*ctx));
     png_structp png = png_create_write_struct_2(PNG_LIBPNG_VER_STRING, ctx, png_error_handler,
                                                 png_warning_handler, NULL, NULL, NULL);
@@ -210,7 +209,7 @@ static int encode_png(FILE *fp, const sd_image_t *image, int compression, sd_err
     }
 
     png_init_io(png, fp);
-    png_set_compression_level(png, level);
+    png_set_compression_level(png, compression < 0 ? 0 : (compression > 9 ? 9 : compression));
     png_set_IHDR(png, info, (png_uint_32)image->width, (png_uint_32)image->height, 8,
                  PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
                  PNG_FILTER_TYPE_DEFAULT);
