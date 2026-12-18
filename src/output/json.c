@@ -339,6 +339,7 @@ json_object *sd_window_info_json(const sd_window_info_t *info)
     json_object_object_add(obj, "height", json_object_new_int(info->height));
     json_object_object_add(obj, "minimized", json_object_new_boolean(info->minimized));
     json_object_object_add(obj, "maximized", json_object_new_boolean(info->maximized));
+    json_object_object_add(obj, "fullscreen", json_object_new_boolean(info->fullscreen));
     return obj;
 }
 

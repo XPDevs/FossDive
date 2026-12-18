@@ -3,11 +3,12 @@
 The first public release of **FossDive**, a free and open-source
 desktop-control framework for external agents, written in pure C.
 
-FossDive gives an agent "eyes and hands" on a Linux X11 desktop: screenshots,
-mouse and keyboard input, window control, an agent-owned on-screen cursor, and
-on-screen permission prompts. It has no built-in AI and no provider
-configuration. An external program drives it through the command line or a
-JSONL session.
+FossDive gives an agent "eyes and hands" on a Linux desktop: screenshots,
+mouse and keyboard input, clipboard access, window and workspace control,
+application launch, an agent-owned on-screen cursor, and on-screen permission
+prompts. It supports X11 and, through xdg-desktop-portal, native Wayland. It
+has no built-in AI and no provider configuration. An external program drives it
+through the command line or a JSONL session.
 
 ## Highlights
 
@@ -24,8 +25,17 @@ JSONL session.
 - **Permission prompts**: on-screen Allow/Deny card for `request_permission`,
   per-action `approval` text, and sensitive window-title keywords (`pay`,
   `checkout`, `send`, `delete`, `transfer`, and more).
-- **Window control**: list, active window, info, focus, move, resize, minimize,
-  maximize and confirmed close.
+- **Window and workspace control**: list, active window, info, focus, move,
+  resize, minimize, maximize, restore, fullscreen and confirmed close; list and
+  switch EWMH workspaces and move windows between them.
+- **Clipboard, waits and launch**: read/write UTF-8 clipboard text, wait for a
+  window or screen change, launch an application without a shell and open
+  http/https/mailto URLs.
+- **Permission policies**: `standard`, `all_input` and `strict`, trusted and
+  always-prompt window lists, and an optional JSONL audit log.
+- **Native Wayland**: xdg-desktop-portal RemoteDesktop input and Screenshot
+  capture, with zenity/kdialog prompts and wl-clipboard support. X11 remains
+  the default when `DISPLAY` is set.
 - **Sessions**: JSONL request/response protocol with action limits, session and
   idle timeouts, emergency stop and full input release on exit.
 - **Configuration** through INI files and command-line overrides.
@@ -53,7 +63,7 @@ The prebuilt binary links against system libraries. On Debian / Ubuntu:
 
 ```sh
 sudo apt install libx11-6 libxtst6 libxrandr2 libxext6 libxcomposite1 \
-  libjson-c5 libpng16-16 libjpeg-turbo8
+  libjson-c5 libpng16-16 libjpeg-turbo8 libdbus-1-3
 ```
 
 On Fedora:
@@ -72,11 +82,13 @@ sudo pacman -S libx11 libxtst libxrandr libxext libxcomposite json-c libpng libj
 
 Build tools: C17 compiler, `make`, `pkg-config`, plus the development packages
 for Xlib, XTest, XRandR, Xext, XComposite, json-c, libpng and libjpeg.
+`libdbus-1-dev` enables the native Wayland backend and `libxft-dev` enables
+UTF-8 fonts in the X11 permission dialog; both are optional.
 
 ```sh
 sudo apt install build-essential pkg-config libx11-dev libxtst-dev \
   libxrandr-dev libxext-dev libxcomposite-dev libjson-c-dev libpng-dev \
-  libjpeg-dev
+  libjpeg-dev libdbus-1-dev libxft-dev
 
 git clone https://github.com/XPDevs/FossDive.git
 cd FossDive
@@ -109,20 +121,26 @@ fossdive --session --virtual-cursor
 
 ## Requirements
 
-- Linux with X11 (`DISPLAY`). XWayland works for X11 applications. The Wayland
-  backend is not implemented in this release.
-- XTEST, SHAPE and Composite extensions.
-- An EWMH-compatible window manager for focus, maximize, minimize, move and
-  resize operations.
+- Linux with X11 (`DISPLAY`), or a Wayland session with xdg-desktop-portal.
+  XWayland works for X11 applications. X11 is preferred when `DISPLAY` is set.
+- X11: XTEST, SHAPE and Composite extensions, and an EWMH-compatible window
+  manager for focus, maximize, minimize, move, resize, restore, fullscreen and
+  workspace operations.
+- Wayland: xdg-desktop-portal with RemoteDesktop and Screenshot support,
+  `zenity` or `kdialog`, and `wl-clipboard` for clipboard access.
 
 ## Known limitations
 
-- X11 only. Native Wayland is not implemented.
+- The native Wayland backend cannot control windows or workspaces, cannot show
+  the virtual cursor and cannot capture a single window; screenshots capture
+  the whole screen. The first input action opens the desktop portal permission
+  dialog.
 - The agent cursor arrow is loaded from a PNG file (`assets/cursor.png` or
   `cursor_asset`, 64x64 pixels or smaller); the halo ring and click ripple are
   drawn by the program.
 - Move and resize on a maximized window fail with `WINDOW_OPERATION_FAILED`.
-- Keyboard input uses XTEST with a 40 ms settle delay after hotkeys.
+- Keyboard input uses XTEST on X11 and portal keysyms on Wayland, with a 40 ms
+  settle delay after hotkeys on X11.
 
 ## Checksums
 

@@ -6,6 +6,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <X11/Xlib.h>
+#include <X11/XKBlib.h>
+
 static json_object *field(json_object *obj, const char *key)
 {
     json_object *value = NULL;
@@ -157,6 +160,56 @@ static void test_typing(const char *log_path, const char *text_path)
     }
     test_result_free(&r);
     check_text_append(text_path, before_text, "a\nb\tc", "newline/tab typing");
+}
+
+static void set_caps_lock(bool enabled)
+{
+    Display *dpy = XOpenDisplay(NULL);
+    if (dpy == NULL) {
+        FAILF("cannot open the test display to change Caps Lock");
+        return;
+    }
+    XkbLockModifiers(dpy, XkbUseCoreKbd, LockMask, enabled ? LockMask : 0);
+    XSync(dpy, False);
+    XCloseDisplay(dpy);
+    settle();
+}
+
+static void test_caps_lock(const char *text_path)
+{
+    set_caps_lock(true);
+    size_t before_text = file_length(text_path);
+    test_result_t r = test_fossdive(NULL, "--keyboard-type", "Hello World 123!", "--json",
+                                   (char *)NULL);
+    CHECK_INT(r.exit_code, 0);
+    json_object *obj = test_parse_json(&r, "type with Caps Lock on");
+    if (obj != NULL) {
+        CHECK(test_json_success(obj));
+        CHECK(field_int(obj, "characters", 16));
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+    check_text_append(text_path, before_text, "Hello World 123!", "Caps Lock typing");
+
+    /* Lowercase text and single-key taps must also respect Caps Lock. */
+    before_text = file_length(text_path);
+    r = test_fossdive(NULL, "--keyboard-type", "lower UPPER", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 0);
+    test_result_free(&r);
+    check_text_append(text_path, before_text, "lower UPPER", "Caps Lock mixed typing");
+
+    before_text = file_length(text_path);
+    r = test_fossdive(NULL, "--keyboard-press", "A", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 0);
+    test_result_free(&r);
+    check_text_append(text_path, before_text, "A", "Caps Lock single key");
+
+    set_caps_lock(false);
+    before_text = file_length(text_path);
+    r = test_fossdive(NULL, "--keyboard-type", "Hello again", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 0);
+    test_result_free(&r);
+    check_text_append(text_path, before_text, "Hello again", "typing after Caps Lock off");
 }
 
 static void test_typing_errors(const char *log_path, const char *text_path)
@@ -445,6 +498,7 @@ int main(void)
     }
     focus_receiver(&receiver);
     test_typing(log_path, text_path);
+    test_caps_lock(text_path);
     test_typing_errors(log_path, text_path);
     test_special_keys(log_path, text_path);
     test_hotkeys(log_path, text_path);

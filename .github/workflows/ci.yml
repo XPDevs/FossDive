@@ -22,7 +22,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config \
             libx11-dev libxtst-dev libxrandr-dev libxext-dev libxcomposite-dev \
-            libjson-c-dev libpng-dev libjpeg-dev \
+            libjson-c-dev libpng-dev libjpeg-dev libdbus-1-dev libxft-dev \
             xvfb xserver-xephyr x11-utils x11-xserver-utils metacity dbus-x11
 
       - name: Build release
@@ -30,6 +30,9 @@ jobs:
 
       - name: Run test suite
         run: xvfb-run -a -s "-screen 0 1280x800x24" make test
+
+      - name: Run AddressSanitizer test suite
+        run: xvfb-run -a -s "-screen 0 1280x800x24" make test-asan
 
       - name: Smoke test CLI
         run: |

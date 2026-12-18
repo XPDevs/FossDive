@@ -11,3 +11,7 @@
 
 # Local test output
 *.log
+
+# Python bytecode
+__pycache__/
+*.pyc

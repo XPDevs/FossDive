@@ -50,7 +50,9 @@ static const char sd_help_text_a[] =
     "  --mouse-press [BUTTON]     Press and hold a mouse button\n"
     "  --mouse-release [BUTTON]   Release a mouse button\n"
     "  --cursor-position          Print the cursor position and display\n"
-    "\n"
+    "\n";
+
+static const char sd_help_text_a1b[] =
     "KEYBOARD\n"
     "  --keyboard-type TEXT       Type UTF-8 text (newline and tab are supported)\n"
     "  --keyboard-press KEY       Tap one key: ENTER, ESC, TAB, F1-F12, arrows, etc.\n"
@@ -64,12 +66,25 @@ static const char sd_help_text_a[] =
     "                             appears only while the agent uses it and hides again\n"
     "                             after virtual_cursor_idle_ms (default 6000, 0 = never).\n"
     "                             The user's real mouse and keyboard stay free.\n"
-    "  --approval TEXT            Ask the user to allow a mouse or keyboard action first\n"
+    "  --approval TEXT            Ask the user to allow a sensitive action first\n"
     "  --request-permission TEXT  Show an Allow/Deny prompt and report the answer\n"
-    "  The agent also asks before mouse or keyboard input in a window whose title contains a\n"
-    "  sensitive keyword such as pay, checkout, send, delete or transfer. Configure the\n"
-    "  list with permission_keywords and the wait with permission_timeout_seconds.\n"
-    "  See docs/VIRTUAL_CURSOR.md and docs/PERMISSIONS.md for details.\n"
+    "  The agent also asks before input in a window whose title contains a sensitive\n"
+    "  keyword such as pay, checkout, send, delete or transfer. Configure the list with\n"
+    "  permission_keywords, trusted windows with permission_allow_windows, always-prompt\n"
+    "  windows with permission_deny_windows, the policy with permission_policy\n"
+    "  (standard, all_input or strict), the wait with permission_timeout_seconds and the\n"
+    "  JSONL audit trail with audit_log. See docs/PERMISSIONS.md for details.\n"
+    "\n"
+    "CLIPBOARD, WAITS AND LAUNCH\n"
+    "  --clipboard-get            Print the clipboard text\n"
+    "  --clipboard-set TEXT       Replace the clipboard with UTF-8 text\n"
+    "  --wait-window TITLE        Wait for a window whose title contains TITLE\n"
+    "      --wait-class CLASS     Also require the window class to contain CLASS\n"
+    "      --timeout-ms N         Wait limit in milliseconds (default 5000)\n"
+    "      --interval-ms N        Poll interval in milliseconds (default 100)\n"
+    "  --wait-screen-change       Wait until the screen (or --region) changes\n"
+    "  --launch-app COMMAND       Launch an application without a shell\n"
+    "  --open-url URL             Open an http, https or mailto URL with xdg-open\n"
     "\n";
 
 static const char sd_help_text_a2[] =
@@ -82,8 +97,16 @@ static const char sd_help_text_a2[] =
     "  --window-resize ID W H     Resize a window's client area\n"
     "  --window-minimize ID       Minimize a window\n"
     "  --window-maximize ID       Maximize a window\n"
+    "  --window-restore ID        Leave maximized, fullscreen and minimized states\n"
+    "  --window-fullscreen ID     Make a window fullscreen\n"
+    "  --window-unfullscreen ID   Leave fullscreen mode\n"
     "  --window-close ID          Ask a window to close (requires --confirm by default)\n"
     "  --confirm, --yes           Confirm a window-close request\n"
+    "\n"
+    "WORKSPACES\n"
+    "  --workspaces               List EWMH workspaces and the current one\n"
+    "  --workspace-switch INDEX   Switch to a workspace by index\n"
+    "  --window-move-to-workspace ID INDEX  Move a window to a workspace\n"
     "\n"
     "WINDOW IDS\n"
     "  Window ids are printed as hexadecimal (for example 0x03a00007). Commands accept\n"
@@ -126,6 +149,7 @@ static const char sd_help_text_b[] =
 void sd_print_help(FILE *out)
 {
     (void)fputs(sd_help_text_a, out);
+    (void)fputs(sd_help_text_a1b, out);
     (void)fputs(sd_help_text_a2, out);
     (void)fputs(sd_help_text_b, out);
 }
@@ -133,11 +157,13 @@ void sd_print_help(FILE *out)
 char *sd_help_text_copy(void)
 {
     size_t a_len = sizeof(sd_help_text_a) - 1;
+    size_t a1b_len = sizeof(sd_help_text_a1b) - 1;
     size_t a2_len = sizeof(sd_help_text_a2) - 1;
     size_t b_len = sizeof(sd_help_text_b) - 1;
-    char *copy = sd_malloc(a_len + a2_len + b_len + 1);
+    char *copy = sd_malloc(a_len + a1b_len + a2_len + b_len + 1);
     memcpy(copy, sd_help_text_a, a_len);
-    memcpy(copy + a_len, sd_help_text_a2, a2_len);
-    memcpy(copy + a_len + a2_len, sd_help_text_b, b_len + 1);
+    memcpy(copy + a_len, sd_help_text_a1b, a1b_len);
+    memcpy(copy + a_len + a1b_len, sd_help_text_a2, a2_len);
+    memcpy(copy + a_len + a1b_len + a2_len, sd_help_text_b, b_len + 1);
     return copy;
 }

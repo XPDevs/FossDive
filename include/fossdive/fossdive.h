@@ -11,6 +11,7 @@
 
 #include <stdint.h>
 
+#include "fossdive/clipboard.h"
 #include "fossdive/config.h"
 #include "fossdive/display.h"
 #include "fossdive/errors.h"
@@ -36,6 +37,8 @@
 #define SD_CAP_WINDOW_CLOSE (1u << 5)
 #define SD_CAP_VIRTUAL_CURSOR (1u << 6)
 #define SD_CAP_PERMISSION_PROMPT (1u << 7)
+#define SD_CAP_CLIPBOARD (1u << 8)
+#define SD_CAP_WORKSPACES (1u << 9)
 
 /*
  * Open the configured display backend and connect to the desktop.

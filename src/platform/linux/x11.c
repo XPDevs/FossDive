@@ -147,6 +147,10 @@ static void intern_atoms(sd_x11_t *x)
     x->atoms.net_moveresize_window = intern(x->dpy, "_NET_MOVERESIZE_WINDOW");
     x->atoms.net_close_window = intern(x->dpy, "_NET_CLOSE_WINDOW");
     x->atoms.net_frame_extents = intern(x->dpy, "_NET_FRAME_EXTENTS");
+    x->atoms.net_current_desktop = intern(x->dpy, "_NET_CURRENT_DESKTOP");
+    x->atoms.net_number_of_desktops = intern(x->dpy, "_NET_NUMBER_OF_DESKTOPS");
+    x->atoms.net_desktop_names = intern(x->dpy, "_NET_DESKTOP_NAMES");
+    x->atoms.net_wm_desktop = intern(x->dpy, "_NET_WM_DESKTOP");
     x->atoms.wm_protocols = intern(x->dpy, "WM_PROTOCOLS");
     x->atoms.wm_delete_window = intern(x->dpy, "WM_DELETE_WINDOW");
     x->atoms.wm_state = intern(x->dpy, "WM_STATE");
@@ -199,7 +203,7 @@ static int x11_open(sd_context_t *ctx, sd_error_t *err)
     intern_atoms(x);
 
     ctx->capabilities = SD_CAP_SCREENSHOT | SD_CAP_WINDOW_INFO | SD_CAP_WINDOW_CONTROL |
-                        SD_CAP_WINDOW_CLOSE;
+                        SD_CAP_WINDOW_CLOSE | SD_CAP_CLIPBOARD | SD_CAP_WORKSPACES;
     if (x->has_xtest) {
         ctx->capabilities |= SD_CAP_INPUT | SD_CAP_RELATIVE_MOUSE | SD_CAP_PERMISSION_PROMPT;
     }
@@ -219,6 +223,8 @@ static void x11_close(sd_context_t *ctx)
     if (x == NULL) {
         return;
     }
+    sd_x11_keyboard_cleanup(ctx);
+    sd_x11_clipboard_cleanup(ctx);
     sd_x11_overlay_cleanup(ctx);
     sd_x11_capture_cleanup(ctx);
     if (x->dpy != NULL) {
@@ -231,7 +237,7 @@ static void x11_close(sd_context_t *ctx)
 static const sd_backend_ops_t x11_ops = {
     .name = "x11",
     .capabilities = SD_CAP_SCREENSHOT | SD_CAP_WINDOW_INFO | SD_CAP_WINDOW_CONTROL |
-                    SD_CAP_WINDOW_CLOSE,
+                    SD_CAP_WINDOW_CLOSE | SD_CAP_CLIPBOARD | SD_CAP_WORKSPACES,
     .open = x11_open,
     .close = x11_close,
     .get_displays = sd_x11_get_displays,
@@ -256,7 +262,14 @@ static const sd_backend_ops_t x11_ops = {
     .window_resize = sd_x11_window_resize,
     .window_minimize = sd_x11_window_minimize,
     .window_maximize = sd_x11_window_maximize,
+    .window_restore = sd_x11_window_restore,
+    .window_fullscreen = sd_x11_window_fullscreen,
     .window_close = sd_x11_window_close,
+    .workspace_list = sd_x11_workspace_list,
+    .workspace_switch = sd_x11_workspace_switch,
+    .window_move_to_workspace = sd_x11_window_move_to_workspace,
+    .clipboard_get = sd_x11_clipboard_get,
+    .clipboard_set = sd_x11_clipboard_set,
     .overlay_show = sd_x11_overlay_show,
     .overlay_move = sd_x11_overlay_move,
     .overlay_jump = sd_x11_overlay_jump,

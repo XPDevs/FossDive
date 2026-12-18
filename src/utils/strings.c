@@ -241,6 +241,9 @@ size_t sd_utf8_encode(uint32_t cp, char out[5])
 
 char *sd_strdup_printf(const char *fmt, ...)
 {
+    if (fmt == NULL) {
+        return sd_strdup("");
+    }
     va_list args;
     va_start(args, fmt);
     va_list copy;

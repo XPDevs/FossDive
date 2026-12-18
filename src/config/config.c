@@ -61,7 +61,12 @@ void sd_config_defaults(sd_config_t *cfg)
                      "send message,send,delete,remove,transfer,donate,confirm payment,log out,"
                      "sign out,unsubscribe",
                      sizeof(cfg->permission_keywords));
+    (void)sd_strlcpy(cfg->permission_policy, "standard", sizeof(cfg->permission_policy));
+    cfg->permission_allow_windows[0] = '\0';
+    cfg->permission_deny_windows[0] = '\0';
     cfg->permission_timeout_seconds = 120;
+    cfg->audit_log[0] = '\0';
+    cfg->allow_launch = true;
 }
 
 int sd_config_set(sd_config_t *cfg, const char *key, const char *value, sd_error_t *err)
@@ -197,11 +202,30 @@ int sd_config_set(sd_config_t *cfg, const char *key, const char *value, sd_error
         (void)sd_strlcpy(cfg->cursor_asset, buffer, sizeof(cfg->cursor_asset));
     } else if (strcmp(key, "permission_keywords") == 0) {
         (void)sd_strlcpy(cfg->permission_keywords, buffer, sizeof(cfg->permission_keywords));
+    } else if (strcmp(key, "permission_policy") == 0) {
+        if (strcmp(buffer, "standard") != 0 && strcmp(buffer, "all_input") != 0 &&
+            strcmp(buffer, "strict") != 0) {
+            return config_set_error(err, key, buffer);
+        }
+        (void)sd_strlcpy(cfg->permission_policy, buffer, sizeof(cfg->permission_policy));
+    } else if (strcmp(key, "permission_allow_windows") == 0) {
+        (void)sd_strlcpy(cfg->permission_allow_windows, buffer,
+                         sizeof(cfg->permission_allow_windows));
+    } else if (strcmp(key, "permission_deny_windows") == 0) {
+        (void)sd_strlcpy(cfg->permission_deny_windows, buffer,
+                         sizeof(cfg->permission_deny_windows));
     } else if (strcmp(key, "permission_timeout_seconds") == 0) {
         if (!sd_parse_int_range(buffer, 0, 86400, &number)) {
             return config_set_error(err, key, buffer);
         }
         cfg->permission_timeout_seconds = number;
+    } else if (strcmp(key, "audit_log") == 0) {
+        (void)sd_strlcpy(cfg->audit_log, buffer, sizeof(cfg->audit_log));
+    } else if (strcmp(key, "allow_launch") == 0) {
+        if (parse_bool_value(buffer, &flag) != SD_OK) {
+            return config_set_error(err, key, buffer);
+        }
+        cfg->allow_launch = flag;
     } else {
         sd_error_set(err, SD_ECODE_CONFIG_ERROR, "Unknown configuration key: '%s'", key);
         return SD_ERR;

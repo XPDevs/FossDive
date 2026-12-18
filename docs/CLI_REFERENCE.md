@@ -20,7 +20,7 @@ Output defaults to human-readable text. Add `--json` (or
 | `--json` | Same as `--output-format json` |
 | `--human` | Same as `--output-format human` |
 | `--config FILE` | Use an explicit configuration file |
-| `--backend NAME` | Override backend: `auto`, `x11`, `wayland` |
+| `--backend NAME` | Override backend: `auto`, `x11`, `wayland`. `auto` prefers X11 when `DISPLAY` is set and uses the Wayland portal backend otherwise. |
 | `--log-level LEVEL` | `debug`, `info`, `warn`, `error`, `off` |
 | `--log-file FILE` | Write logs to FILE instead of stderr |
 | `--virtual-cursor` | Give the agent its own on-screen cursor (default off) |
@@ -36,7 +36,7 @@ Output defaults to human-readable text. Add `--json` (or
 | `--quality N` | JPEG quality, 1-100 (default 85) |
 | `--compression N` | PNG zlib level, 0-9 (default 6) |
 | `--display ID` | Capture one display by id |
-| `--window ID` | Capture one window by XID |
+| `--window ID` | Capture one window by XID (X11 only) |
 | `--region X,Y,W,H` | Capture a rectangle of the virtual desktop |
 | `--max-width N` | Scale the image down to at most N pixels wide |
 | `--max-height N` | Scale the image down to at most N pixels high |
@@ -75,21 +75,45 @@ position. See [VIRTUAL_CURSOR.md](VIRTUAL_CURSOR.md).
 Key names are case-insensitive. Single characters and Unicode code points are
 also accepted where the layout allows them.
 
+## Clipboard, waits and launch
+
+| Option | Description |
+| --- | --- |
+| `--clipboard-get` | Print the clipboard text |
+| `--clipboard-set TEXT` | Replace the clipboard with UTF-8 text (at most 1 MiB) |
+| `--wait-window TITLE` | Wait for a window whose title contains TITLE |
+| `--wait-class CLASS` | Also require the window class to contain CLASS (with `--wait-window`) |
+| `--timeout-ms N` | Wait limit in milliseconds, 1..600000 (default 5000) |
+| `--interval-ms N` | Poll interval in milliseconds, 10..5000 (default 100) |
+| `--wait-screen-change` | Wait until the screen, or the rectangle given with `--region`, changes |
+| `--launch-app COMMAND` | Launch an application without a shell |
+| `--open-url URL` | Open an `http://`, `https://` or `mailto:` URL with `xdg-open` |
+
+`--timeout-ms` and `--interval-ms` are valid only with `--wait-window` or
+`--wait-screen-change`. `--wait-class` is valid only with `--wait-window`.
+`--launch-app` and `--open-url` are disabled when `allow_launch = false`.
+
 ## Agent cursor and permissions
 
 | Option | Description |
 | --- | --- |
 | `--virtual-cursor` | Mouse actions use the agent cursor: a cyan arrow loaded from the PNG asset (`assets/cursor.png`, or `cursor_asset` in the configuration file) with a halo ring, smooth motion and a click ripple. It appears only while the agent uses it and hides after `virtual_cursor_idle_ms` (default 6000, 0 = never). |
-| `--approval TEXT` | Ask the user to allow a mouse or keyboard action first |
+| `--approval TEXT` | Ask the user to allow a sensitive action first |
 | `--request-permission TEXT` | Show an Allow/Deny prompt and report the answer |
 
 `--approval` is valid with mouse click, double-click, right-click, press,
-scroll, drag, and keyboard type, press, hold and hotkey.
+scroll, drag; keyboard type, press, hold and hotkey; screenshot; window focus,
+move, resize, minimize, maximize, restore, fullscreen and close; workspace
+switch and window move to workspace; clipboard get and set; launch app and
+open URL.
 
-The agent also asks before mouse or keyboard input in a window whose title
-contains a sensitive keyword such as `pay`, `checkout`, `send`, `delete` or
-`transfer`. Configure the list with `permission_keywords` and the wait with
-`permission_timeout_seconds`. See [PERMISSIONS.md](PERMISSIONS.md).
+The agent also asks before sensitive actions according to
+`permission_policy` (`standard`, `all_input` or `strict`), the trusted and
+always-prompt window lists, and sensitive window-title keywords such as `pay`,
+`checkout`, `send`, `delete` or `transfer`. Configure the policy with
+`permission_policy`, the lists with `permission_allow_windows` and
+`permission_deny_windows`, the wait with `permission_timeout_seconds`, and the
+JSONL audit trail with `audit_log`. See [PERMISSIONS.md](PERMISSIONS.md).
 
 ## Windows
 
@@ -103,11 +127,26 @@ contains a sensitive keyword such as `pay`, `checkout`, `send`, `delete` or
 | `--window-resize ID W H` | Resize a window's client area |
 | `--window-minimize ID` | Minimize a window |
 | `--window-maximize ID` | Maximize a window |
+| `--window-restore ID` | Leave maximized, fullscreen and minimized states |
+| `--window-fullscreen ID` | Make a window fullscreen |
+| `--window-unfullscreen ID` | Leave fullscreen mode |
 | `--window-close ID` | Ask a window to close (requires `--confirm` by default) |
 | `--confirm`, `--yes` | Confirm a window-close request |
 
 Window ids are printed as hexadecimal (for example `0x03a00007`). Commands
-accept decimal, `0x`-prefixed or JSON integer ids.
+accept decimal, `0x`-prefixed or JSON integer ids. In JSON requests the field
+is named `window_id`; `id` is always the request id.
+
+## Workspaces
+
+| Option | Description |
+| --- | --- |
+| `--workspaces` | List EWMH workspaces and the current one |
+| `--workspace-switch INDEX` | Switch to a workspace by index |
+| `--window-move-to-workspace ID INDEX` | Move a window to a workspace |
+
+Workspaces need an EWMH-compatible window manager on X11 and are not
+available on the Wayland portal backend.
 
 ## Persistent session
 
@@ -127,9 +166,10 @@ Example request lines:
 {"id":4,"action":"mouse_click","button":"left"}
 {"id":5,"action":"keyboard_type","text":"Hello world"}
 {"id":6,"action":"virtual_cursor","show":true}
-{"id":7,"action":"request_permission","reason":"Send the email to Bob"}
-{"id":8,"action":"emergency_stop"}
-{"id":9,"action":"shutdown"}
+{"id":7,"action":"window_info","window_id":"0x05200003"}
+{"id":8,"action":"request_permission","reason":"Send the email to Bob"}
+{"id":9,"action":"emergency_stop"}
+{"id":10,"action":"shutdown"}
 ```
 
 See [JSON_PROTOCOL.md](JSON_PROTOCOL.md) for every action, field and error
@@ -149,6 +189,8 @@ code.
 | 8 | Limit or timeout reached |
 | 9 | Screenshot or I/O error |
 | 130 | Emergency stop (SIGINT/SIGTERM/SIGUSR1) |
+
+`LAUNCH_FAILED` and other action failures use exit code 1.
 
 ## Examples
 

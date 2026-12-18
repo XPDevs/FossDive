@@ -61,7 +61,18 @@ typedef struct sd_backend_ops {
                          sd_error_t *err);
     int (*window_minimize)(sd_context_t *ctx, unsigned long id, sd_error_t *err);
     int (*window_maximize)(sd_context_t *ctx, unsigned long id, sd_error_t *err);
+    int (*window_restore)(sd_context_t *ctx, unsigned long id, sd_error_t *err);
+    int (*window_fullscreen)(sd_context_t *ctx, unsigned long id, bool fullscreen,
+                             sd_error_t *err);
     int (*window_close)(sd_context_t *ctx, unsigned long id, bool *closed, sd_error_t *err);
+
+    int (*workspace_list)(sd_context_t *ctx, sd_workspace_list_t *list, sd_error_t *err);
+    int (*workspace_switch)(sd_context_t *ctx, int index, sd_error_t *err);
+    int (*window_move_to_workspace)(sd_context_t *ctx, unsigned long id, int index,
+                                    sd_error_t *err);
+
+    int (*clipboard_get)(sd_context_t *ctx, char **text, sd_error_t *err);
+    int (*clipboard_set)(sd_context_t *ctx, const char *text, sd_error_t *err);
 
     /* Agent cursor overlay. visible=false hides it; visible=true shows it at x,y. */
     int (*overlay_show)(sd_context_t *ctx, bool visible, int x, int y, sd_error_t *err);
@@ -103,6 +114,9 @@ struct sd_context {
     /* Milliseconds spent waiting for the user in permission prompts (this action). */
     uint64_t permission_wait_ms;
 
+    /* Absolute deadline for the current action (0 = no deadline). */
+    uint64_t action_deadline_ms;
+
     /* Previous successful screenshot, used for change detection and skip. */
     bool has_last_shot;
     uint64_t last_hash;
@@ -125,6 +139,8 @@ struct sd_context {
 
 /* Backend registry (src/platform/backend.c). */
 const sd_backend_ops_t *sd_backend_x11(void);
+const sd_backend_ops_t *sd_backend_wayland(void);
+bool sd_backend_wayland_available(void);
 const sd_backend_ops_t *sd_backend_select(const char *requested, sd_error_t *err);
 
 /* Agent virtual cursor (src/input/virtual_cursor.c). */
@@ -138,12 +154,30 @@ int sd_virtual_cursor_hide(sd_context_t *ctx);
 /* Permission prompts (src/input/permission.c). */
 int sd_permission_request(sd_context_t *ctx, const char *reason, bool *granted,
                           bool *timed_out, sd_error_t *err);
-/* Ask the user when approval is given or the active window title is sensitive. */
-int sd_permission_precheck(sd_context_t *ctx, const char *action, const char *approval,
-                           sd_error_t *err);
+/*
+ * Ask the user when approval is given, the configured policy requires it, or
+ * the active window matches a keyword/deny rule. detail is shown in the dialog;
+ * audit_detail is written to the audit log (it can redact typed text).
+ */
+int sd_permission_precheck(sd_context_t *ctx, const char *action, const char *detail,
+                           const char *audit_detail, const char *approval, sd_error_t *err);
+
+/* Append one JSONL audit record when audit_log is configured (src/input/audit.c). */
+void sd_audit_record(sd_context_t *ctx, const char *event, const char *action,
+                     const char *detail, const char *decision, const char *trigger,
+                     const char *approval, const char *window, long elapsed_ms);
+
+/* Action deadline helpers. Permission waits extend the deadline (src/core/actions.c). */
+void sd_action_begin_timeout(sd_context_t *ctx);
+void sd_action_extend_deadline(sd_context_t *ctx, uint64_t added_ms);
+uint64_t sd_action_remaining_ms(const sd_context_t *ctx);
+bool sd_action_timed_out(const sd_context_t *ctx);
 
 /* True after SIGINT/SIGTERM/SIGUSR1 was received by the session loop. */
 bool sd_session_stop_requested(void);
+
+/* Detached process launch (src/input/launch.c). argv must be NULL-terminated. */
+int sd_launch_process(char *const argv[], sd_error_t *err);
 
 /* Clock helpers (src/utils/time.c). */
 uint64_t sd_now_ms(void);

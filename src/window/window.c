@@ -222,3 +222,96 @@ int sd_window_close(sd_context_t *ctx, unsigned long id, bool *closed, sd_error_
     }
     return ctx->ops->window_close(ctx, id, closed, err);
 }
+
+int sd_window_restore(sd_context_t *ctx, unsigned long id, sd_error_t *err)
+{
+    if (window_backend_ready(ctx, err) != SD_OK || check_window_id(id, err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (ctx->ops->window_restore == NULL) {
+        sd_error_set(err, SD_ECODE_CAPABILITY_UNSUPPORTED, "Restoring windows is not supported.");
+        return SD_ERR;
+    }
+    return ctx->ops->window_restore(ctx, id, err);
+}
+
+int sd_window_fullscreen(sd_context_t *ctx, unsigned long id, bool fullscreen, sd_error_t *err)
+{
+    if (window_backend_ready(ctx, err) != SD_OK || check_window_id(id, err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (ctx->ops->window_fullscreen == NULL) {
+        sd_error_set(err, SD_ECODE_CAPABILITY_UNSUPPORTED,
+                     "Fullscreen control is not supported.");
+        return SD_ERR;
+    }
+    return ctx->ops->window_fullscreen(ctx, id, fullscreen, err);
+}
+
+void sd_workspace_list_free(sd_workspace_list_t *list)
+{
+    if (list == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < list->count; i++) {
+        free(list->items[i].name);
+    }
+    free(list->items);
+    list->items = NULL;
+    list->count = 0;
+    list->current = 0;
+}
+
+int sd_workspace_list(sd_context_t *ctx, sd_workspace_list_t *list, sd_error_t *err)
+{
+    if (list == NULL) {
+        sd_error_set(err, SD_ECODE_INTERNAL_ERROR, "No workspace list was provided.");
+        return SD_ERR;
+    }
+    memset(list, 0, sizeof(*list));
+    if (window_backend_ready(ctx, err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (ctx->ops->workspace_list == NULL) {
+        sd_error_set(err, SD_ECODE_CAPABILITY_UNSUPPORTED, "Workspaces are not supported.");
+        return SD_ERR;
+    }
+    int rc = ctx->ops->workspace_list(ctx, list, err);
+    if (rc != SD_OK) {
+        sd_workspace_list_free(list);
+    }
+    return rc;
+}
+
+int sd_workspace_switch(sd_context_t *ctx, int index, sd_error_t *err)
+{
+    if (window_backend_ready(ctx, err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (index < 0) {
+        sd_error_set(err, SD_ECODE_INVALID_PARAMETER, "Workspace index cannot be negative.");
+        return SD_ERR;
+    }
+    if (ctx->ops->workspace_switch == NULL) {
+        sd_error_set(err, SD_ECODE_CAPABILITY_UNSUPPORTED, "Switching workspaces is not supported.");
+        return SD_ERR;
+    }
+    return ctx->ops->workspace_switch(ctx, index, err);
+}
+
+int sd_window_move_to_workspace(sd_context_t *ctx, unsigned long id, int index, sd_error_t *err)
+{
+    if (window_backend_ready(ctx, err) != SD_OK || check_window_id(id, err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (index < 0) {
+        sd_error_set(err, SD_ECODE_INVALID_PARAMETER, "Workspace index cannot be negative.");
+        return SD_ERR;
+    }
+    if (ctx->ops->window_move_to_workspace == NULL) {
+        sd_error_set(err, SD_ECODE_CAPABILITY_UNSUPPORTED,
+                     "Moving windows between workspaces is not supported.");
+        return SD_ERR;
+    }
+    return ctx->ops->window_move_to_workspace(ctx, id, index, err);
+}

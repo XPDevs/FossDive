@@ -734,7 +734,8 @@ static void test_emergency_stop_with_receiver(void)
 
     char request[512];
     (void)snprintf(request, sizeof(request),
-                   "{\"id\":1,\"action\":\"window_focus\",\"id\":\"0x%lx\"}", receiver.id);
+                   "{\"id\":1,\"action\":\"window_focus\",\"window_id\":\"0x%lx\"}",
+                   receiver.id);
     json_object *obj = session_exchange(&s, request, "session focus", 3000);
     if (obj != NULL) {
         CHECK(test_json_success(obj));
@@ -925,6 +926,217 @@ static void test_timeouts(void)
     }
 }
 
+static void write_text_file(const char *path, const char *content)
+{
+    FILE *fp = fopen(path, "w");
+    if (fp == NULL) {
+        FAILF("cannot write %s", path);
+        return;
+    }
+    (void)fputs(content, fp);
+    (void)fclose(fp);
+}
+
+static void test_new_actions_and_permissions(void)
+{
+    char config_path[600];
+    char audit_path[600];
+    test_tmp_path(config_path, sizeof(config_path), "session-new.ini");
+    test_tmp_path(audit_path, sizeof(audit_path), "session-audit.jsonl");
+    (void)unlink(audit_path);
+
+    char content[1200];
+    (void)snprintf(content, sizeof(content),
+                   "audit_log = %s\n"
+                   "permission_timeout_seconds = 1\n"
+                   "allow_launch = true\n"
+                   "log_level = error\n",
+                   audit_path);
+    write_text_file(config_path, content);
+
+    test_session_t s;
+    CHECK_INT(session_start(&s, "session-new-err", "--config", config_path, (char *)NULL), 0);
+    if (s.pid >= 0) {
+        json_object *obj = session_exchange(
+            &s, "{\"id\":1,\"action\":\"clipboard_set\",\"text\":\"hello world\"}",
+            "clipboard set", 3000);
+        if (obj != NULL) {
+            CHECK(test_json_success(obj));
+            CHECK(field(obj, "set") != NULL && json_object_get_boolean(field(obj, "set")));
+            CHECK(field_int(obj, "characters", 11));
+            CHECK(field_int(obj, "bytes", 11));
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(&s, "{\"id\":2,\"action\":\"clipboard_get\"}",
+                               "clipboard get", 3000);
+        if (obj != NULL) {
+            CHECK(test_json_success(obj));
+            json_object *text = field(obj, "text");
+            CHECK(text != NULL && strcmp(json_object_get_string(text), "hello world") == 0);
+            CHECK(field_int(obj, "characters", 11));
+            CHECK(field_int(obj, "bytes", 11));
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(&s, "{\"id\":3,\"action\":\"clipboard_set\",\"text\":\"\"}",
+                               "clipboard set empty", 3000);
+        if (obj != NULL) {
+            CHECK(test_json_success(obj));
+            CHECK(field_int(obj, "bytes", 0));
+            json_object_put(obj);
+        }
+        obj = session_exchange(&s, "{\"id\":4,\"action\":\"clipboard_get\"}",
+                               "clipboard get empty", 3000);
+        if (obj != NULL) {
+            CHECK(test_json_success(obj));
+            json_object *text = field(obj, "text");
+            CHECK(text != NULL && strcmp(json_object_get_string(text), "") == 0);
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(
+            &s,
+            "{\"id\":5,\"action\":\"wait_for_window\",\"title\":\"No Such Window\","
+            "\"timeout_ms\":100,\"interval_ms\":20}",
+            "wait window timeout", 3000);
+        if (obj != NULL) {
+            expect_error_response(obj, "wait_for_window", "ACTION_TIMEOUT", "wait window timeout");
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(
+            &s,
+            "{\"id\":6,\"action\":\"wait_for_screen_change\",\"timeout_ms\":100,"
+            "\"interval_ms\":20}",
+            "wait screen timeout", 3000);
+        if (obj != NULL) {
+            expect_error_response(obj, "wait_for_screen_change", "ACTION_TIMEOUT",
+                                  "wait screen timeout");
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(
+            &s, "{\"id\":7,\"action\":\"launch_app\",\"command\":\"/bin/true\"}",
+            "launch true", 3000);
+        if (obj != NULL) {
+            CHECK(test_json_success(obj));
+            CHECK(field(obj, "launched") != NULL && json_object_get_boolean(field(obj, "launched")));
+            CHECK(field_int(obj, "arguments", 0));
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(
+            &s,
+            "{\"id\":8,\"action\":\"launch_app\",\"command\":\"/bin/echo\","
+            "\"args\":[\"hello\",\"world\"]}",
+            "launch echo", 3000);
+        if (obj != NULL) {
+            CHECK(test_json_success(obj));
+            CHECK(field_int(obj, "arguments", 2));
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(
+            &s,
+            "{\"id\":9,\"action\":\"launch_app\",\"command\":\"/nonexistent/fossdive-test\"}",
+            "launch missing", 3000);
+        if (obj != NULL) {
+            expect_error_response(obj, "launch_app", "LAUNCH_FAILED", "launch missing");
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(
+            &s, "{\"id\":10,\"action\":\"open_url\",\"url\":\"ftp://example.com\"}",
+            "open url bad scheme", 3000);
+        if (obj != NULL) {
+            expect_error_response(obj, "open_url", "INVALID_PARAMETER", "open url bad scheme");
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(&s, "{\"id\":11,\"action\":\"shutdown\"}", "shutdown new",
+                               3000);
+        if (obj != NULL) {
+            CHECK(test_json_success(obj));
+            json_object_put(obj);
+        }
+        CHECK_INT(session_wait_exit(&s, 3000), 0);
+        session_cleanup(&s);
+        (void)unlink(s.stderr_path);
+    }
+
+    /* Strict policy gates clipboard reads and launch actions; prompts time out. */
+    (void)unlink(audit_path);
+    (void)snprintf(content, sizeof(content),
+                   "permission_policy = strict\n"
+                   "audit_log = %s\n"
+                   "permission_timeout_seconds = 1\n"
+                   "allow_launch = false\n"
+                   "log_level = error\n",
+                   audit_path);
+    write_text_file(config_path, content);
+
+    CHECK_INT(session_start(&s, "session-policy-err", "--config", config_path, (char *)NULL), 0);
+    if (s.pid >= 0) {
+        json_object *obj = session_exchange(
+            &s,
+            "{\"id\":1,\"action\":\"request_permission\",\"reason\":\"Test permission\"}",
+            "request permission timeout", 4000);
+        if (obj != NULL) {
+            CHECK(test_json_success(obj));
+            CHECK(field(obj, "granted") != NULL && !json_object_get_boolean(field(obj, "granted")));
+            CHECK(field(obj, "timed_out") != NULL && json_object_get_boolean(field(obj, "timed_out")));
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(&s, "{\"id\":2,\"action\":\"clipboard_get\"}",
+                               "strict clipboard get", 4000);
+        if (obj != NULL) {
+            expect_error_response(obj, "clipboard_get", "PERMISSION_DENIED",
+                                  "strict clipboard get");
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(
+            &s, "{\"id\":3,\"action\":\"launch_app\",\"command\":\"/bin/true\"}",
+            "launch disabled", 3000);
+        if (obj != NULL) {
+            expect_error_response(obj, "launch_app", "PERMISSION_DENIED", "launch disabled");
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(
+            &s, "{\"id\":4,\"action\":\"open_url\",\"url\":\"https://example.com\"}",
+            "open url disabled", 3000);
+        if (obj != NULL) {
+            expect_error_response(obj, "open_url", "PERMISSION_DENIED", "open url disabled");
+            json_object_put(obj);
+        }
+
+        obj = session_exchange(&s, "{\"id\":5,\"action\":\"shutdown\"}", "shutdown policy",
+                               3000);
+        if (obj != NULL) {
+            CHECK(test_json_success(obj));
+            json_object_put(obj);
+        }
+        CHECK_INT(session_wait_exit(&s, 3000), 0);
+        session_cleanup(&s);
+        (void)unlink(s.stderr_path);
+    }
+
+    char *audit = test_read_file(audit_path);
+    CHECK(audit != NULL);
+    if (audit != NULL) {
+        CHECK(strstr(audit, "\"action\":\"request_permission\"") != NULL);
+        CHECK(strstr(audit, "\"decision\":\"timed_out\"") != NULL);
+        CHECK(strstr(audit, "\"action\":\"clipboard_get\"") != NULL);
+        CHECK(strstr(audit, "\"trigger\":\"policy_strict\"") != NULL);
+    }
+    free(audit);
+    (void)unlink(config_path);
+    (void)unlink(audit_path);
+}
+
 int main(void)
 {
     (void)signal(SIGPIPE, SIG_IGN);
@@ -935,5 +1147,6 @@ int main(void)
     run_signal_test(SIGINT, "session-sigint-err");
     run_signal_test(SIGTERM, "session-sigterm-err");
     test_timeouts();
+    test_new_actions_and_permissions();
     return test_summary("test_session");
 }

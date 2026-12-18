@@ -1,26 +1,31 @@
 /*
  * FossDive -- on-screen Allow/Deny permission dialog for X11.
  *
- * A small modal card drawn with core Xlib. The user answers with the real
- * mouse (clicking Allow or Deny) or the keyboard (Y = allow, Esc/N = deny).
- * The agent is paused while this window is open. Keyboard focus returns to the
- * previous window when it closes.
+ * A small modal card. The user answers with the real mouse (clicking Allow or
+ * Deny) or the keyboard (Y = allow, Esc/N/Enter = deny). The agent is paused
+ * while this window is open. Keyboard focus returns to the previous window when
+ * it closes. When Xft is available the dialog renders UTF-8 text with a
+ * scalable font; otherwise it falls back to core X fonts and replaces
+ * non-ASCII characters with '?'.
  */
 #include "x11_internal.h"
 
+#ifdef SD_HAVE_XFT
+#include <X11/Xft/Xft.h>
+#endif
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
 
 #define SD_DLG_W 680
-#define SD_DLG_H 320
+#define SD_DLG_H 402
 #define SD_DLG_PAD 28
 #define SD_DLG_BTN_W 200
 #define SD_DLG_BTN_H 48
-#define SD_DLG_BTN_Y 248
-#define SD_DLG_BODY_Y 70
-#define SD_DLG_LINE_STEP 19
-#define SD_DLG_MAX_LINES 8
+#define SD_DLG_BTN_Y 326
+#define SD_DLG_BODY_Y 72
+#define SD_DLG_LINE_STEP 21
+#define SD_DLG_MAX_LINES 9
 #define SD_DLG_LINE_CHARS 256
 
 typedef struct sd_dlg_style {
@@ -29,6 +34,13 @@ typedef struct sd_dlg_style {
     GC gc;
     XFontStruct *title_font;
     XFontStruct *body_font;
+    bool use_xft;
+#ifdef SD_HAVE_XFT
+    XftFont *title_xft;
+    XftFont *body_xft;
+    XftDraw *xft_draw;
+    XftColor xft_colors[5]; /* title, body, hint, allow, deny */
+#endif
     unsigned long bg;
     unsigned long card;
     unsigned long title_fg;
@@ -62,6 +74,45 @@ static XFontStruct *dlg_load_font(Display *dpy, const char *const *names, size_t
     }
     return NULL;
 }
+
+#ifdef SD_HAVE_XFT
+static XftFont *dlg_open_xft_font(Display *dpy, int screen, const char *name, const char *fallback)
+{
+    XftFont *font = XftFontOpenName(dpy, screen, name);
+    if (font == NULL) {
+        font = XftFontOpenName(dpy, screen, fallback);
+    }
+    return font;
+}
+
+static bool dlg_xft_alloc_colors(Display *dpy, int screen, Colormap cmap, XftColor colors[5])
+{
+    static const char *const specs[5] = {"#FFFFFF", "#D8DCE3", "#8B93A1", "#00E5FF", "#FFFFFF"};
+    Visual *visual = DefaultVisual(dpy, screen);
+    int allocated = 0;
+    for (int i = 0; i < 5; i++) {
+        if (!XftColorAllocName(dpy, visual, cmap, specs[i], &colors[i])) {
+            break;
+        }
+        allocated++;
+    }
+    if (allocated == 5) {
+        return true;
+    }
+    for (int i = 0; i < allocated; i++) {
+        XftColorFree(dpy, visual, cmap, &colors[i]);
+    }
+    return false;
+}
+
+static void dlg_xft_free_colors(Display *dpy, int screen, Colormap cmap, XftColor colors[5])
+{
+    Visual *visual = DefaultVisual(dpy, screen);
+    for (int i = 0; i < 5; i++) {
+        XftColorFree(dpy, visual, cmap, &colors[i]);
+    }
+}
+#endif
 
 /* Display columns for one UTF-8 code point (ASCII = 1, wide = 2). */
 static int dlg_cp_columns(uint32_t cp)
@@ -148,22 +199,112 @@ static int dlg_wrap(const char *text, int max_cols, char lines[][SD_DLG_LINE_CHA
     return line_count;
 }
 
+/* Core X fonts cannot draw UTF-8; replace non-ASCII code points with '?'. */
+static void dlg_core_text(const char *text, char *out, size_t out_size)
+{
+    if (out_size == 0) {
+        return;
+    }
+    size_t len = text != NULL ? strlen(text) : 0;
+    size_t pos = 0;
+    size_t used_out = 0;
+    while (pos < len && used_out + 1 < out_size) {
+        uint32_t cp = 0;
+        size_t used = sd_utf8_decode(text + pos, len - pos, &cp);
+        if (used == 0) {
+            cp = '?';
+            used = 1;
+        }
+        if (cp < 0x20 || cp == 0x7F) {
+            out[used_out++] = ' ';
+        } else if (cp < 0x80) {
+            out[used_out++] = (char)cp;
+        } else {
+            out[used_out++] = '?';
+        }
+        pos += used;
+    }
+    out[used_out] = '\0';
+}
+
+static int dlg_text_width(sd_dlg_style_t *s, const char *text, bool title)
+{
+#ifdef SD_HAVE_XFT
+    if (s->use_xft) {
+        XGlyphInfo extents;
+        XftFont *font = title ? s->title_xft : s->body_xft;
+        XftTextExtentsUtf8(s->dpy, font, (const FcChar8 *)text, (int)strlen(text), &extents);
+        return extents.xOff;
+    }
+#else
+    (void)title;
+#endif
+    char safe[1024];
+    dlg_core_text(text, safe, sizeof(safe));
+    XFontStruct *font = title ? s->title_font : s->body_font;
+    return XTextWidth(font, safe, (int)strlen(safe));
+}
+
+static void dlg_draw_text(sd_dlg_style_t *s, const char *text, int x, int baseline, bool title,
+                          unsigned long core_color, int xft_color_index)
+{
+#ifdef SD_HAVE_XFT
+    if (s->use_xft) {
+        XftFont *font = title ? s->title_xft : s->body_xft;
+        XftDrawStringUtf8(s->xft_draw, &s->xft_colors[xft_color_index], font, x, baseline,
+                          (const FcChar8 *)text, (int)strlen(text));
+        return;
+    }
+#else
+    (void)xft_color_index;
+#endif
+    char safe[1024];
+    dlg_core_text(text, safe, sizeof(safe));
+    XFontStruct *font = title ? s->title_font : s->body_font;
+    XSetFont(s->dpy, s->gc, font->fid);
+    XSetForeground(s->dpy, s->gc, core_color);
+    XDrawString(s->dpy, s->win, s->gc, x, baseline, safe, (int)strlen(safe));
+}
+
 static void dlg_rect_text(sd_dlg_style_t *s, int x, int y, int w, int h, unsigned long bg,
-                          unsigned long fg, const char *label)
+                          unsigned long fg, int xft_color_index, const char *label)
 {
     XSetForeground(s->dpy, s->gc, bg);
     XFillRectangle(s->dpy, s->win, s->gc, x, y, (unsigned int)w, (unsigned int)h);
     XSetForeground(s->dpy, s->gc, s->border);
     XDrawRectangle(s->dpy, s->win, s->gc, x, y, (unsigned int)w, (unsigned int)h);
-    int text_w = XTextWidth(s->body_font, label, (int)strlen(label));
-    int text_h = s->body_font->ascent + s->body_font->descent;
-    XSetForeground(s->dpy, s->gc, fg);
-    XDrawString(s->dpy, s->win, s->gc, x + (w - text_w) / 2, y + (h + text_h) / 2 - s->body_font->descent,
-                label, (int)strlen(label));
+    int text_w = dlg_text_width(s, label, false);
+    int ascent = 0;
+    int descent = 0;
+#ifdef SD_HAVE_XFT
+    if (s->use_xft) {
+        ascent = s->body_xft->ascent;
+        descent = s->body_xft->descent;
+    } else
+#endif
+    {
+        ascent = s->body_font->ascent;
+        descent = s->body_font->descent;
+    }
+    int text_h = ascent + descent;
+    int baseline = y + (h + text_h) / 2 - descent;
+    dlg_draw_text(s, label, x + (w - text_w) / 2, baseline, false, fg, xft_color_index);
+}
+
+static int dlg_seconds_left(uint64_t deadline)
+{
+    if (deadline == 0) {
+        return -1;
+    }
+    uint64_t now = sd_now_ms();
+    if (now >= deadline) {
+        return 0;
+    }
+    return (int)((deadline - now + 999u) / 1000u);
 }
 
 static void dlg_draw(sd_dlg_style_t *s, const char *title, char lines[][SD_DLG_LINE_CHARS],
-                     int line_count, bool allow_hover, bool deny_hover)
+                     int line_count, bool allow_hover, bool deny_hover, int seconds_left)
 {
     Display *dpy = s->dpy;
     XSetForeground(dpy, s->gc, s->bg);
@@ -173,30 +314,34 @@ static void dlg_draw(sd_dlg_style_t *s, const char *title, char lines[][SD_DLG_L
     XSetForeground(dpy, s->gc, s->allow_fg);
     XFillRectangle(dpy, s->win, s->gc, 0, 0, SD_DLG_W, 6);
 
-    XSetForeground(dpy, s->gc, s->title_fg);
-    XSetFont(dpy, s->gc, s->title_font->fid);
-    XDrawString(dpy, s->win, s->gc, SD_DLG_PAD, 44, title != NULL ? title : "FossDive permission request",
-                (int)strlen(title != NULL ? title : "FossDive permission request"));
+    dlg_draw_text(s, title != NULL ? title : "FossDive permission request", SD_DLG_PAD, 44, true,
+                  s->title_fg, 0);
 
-    XSetFont(dpy, s->gc, s->body_font->fid);
-    XSetForeground(dpy, s->gc, s->body_fg);
     for (int i = 0; i < line_count; i++) {
-        XDrawString(dpy, s->win, s->gc, SD_DLG_PAD, SD_DLG_BODY_Y + i * SD_DLG_LINE_STEP, lines[i],
-                    (int)strlen(lines[i]));
+        dlg_draw_text(s, lines[i], SD_DLG_PAD, SD_DLG_BODY_Y + i * SD_DLG_LINE_STEP, false,
+                      s->body_fg, 1);
     }
 
-    XSetForeground(dpy, s->gc, s->hint_fg);
-    const char *hint = "The agent is paused. Choose Allow or Deny.";
-    const char *keys = "Keyboard: Y = allow, Esc or N = deny.";
-    XDrawString(dpy, s->win, s->gc, SD_DLG_PAD, 218, hint, (int)strlen(hint));
-    XDrawString(dpy, s->win, s->gc, SD_DLG_PAD, 236, keys, (int)strlen(keys));
+    char hint[192];
+    if (seconds_left >= 0) {
+        (void)snprintf(hint, sizeof(hint),
+                       "The agent is paused. Choose Allow or Deny. Time left: %ds.", seconds_left);
+    } else {
+        (void)snprintf(hint, sizeof(hint),
+                       "The agent is paused. Choose Allow or Deny. No time limit.");
+    }
+    const char *keys = "Keyboard: Y = allow, Esc, N or Enter = deny.";
+    dlg_draw_text(s, hint, SD_DLG_PAD, 278, false, s->hint_fg, 2);
+    dlg_draw_text(s, keys, SD_DLG_PAD, 299, false, s->hint_fg, 2);
 
     int deny_x = SD_DLG_PAD;
     int allow_x = SD_DLG_W - SD_DLG_PAD - SD_DLG_BTN_W;
     dlg_rect_text(s, deny_x, SD_DLG_BTN_Y, SD_DLG_BTN_W, SD_DLG_BTN_H,
-                  deny_hover ? s->card : s->deny_bg, s->deny_fg, deny_hover ? "Deny (Esc)" : "Deny");
+                  deny_hover ? s->card : s->deny_bg, s->deny_fg, 4,
+                  deny_hover ? "Deny (Esc)" : "Deny");
     dlg_rect_text(s, allow_x, SD_DLG_BTN_Y, SD_DLG_BTN_W, SD_DLG_BTN_H,
-                  allow_hover ? s->title_fg : s->allow_bg, s->allow_fg, allow_hover ? "Allow (Y)" : "Allow");
+                  allow_hover ? s->title_fg : s->allow_bg, s->allow_fg, 3,
+                  allow_hover ? "Allow (Y)" : "Allow");
     XFlush(dpy);
 }
 
@@ -225,8 +370,10 @@ int sd_x11_permission_prompt(sd_context_t *ctx, const char *title, const char *m
 
     static const char *const title_fonts[] = {"10x20", "9x15bold", "9x15", "fixed"};
     static const char *const body_fonts[] = {"9x15", "9x15bold", "fixed"};
-    XFontStruct *title_font = dlg_load_font(dpy, title_fonts, sizeof(title_fonts) / sizeof(title_fonts[0]));
-    XFontStruct *body_font = dlg_load_font(dpy, body_fonts, sizeof(body_fonts) / sizeof(body_fonts[0]));
+    XFontStruct *title_font =
+        dlg_load_font(dpy, title_fonts, sizeof(title_fonts) / sizeof(title_fonts[0]));
+    XFontStruct *body_font =
+        dlg_load_font(dpy, body_fonts, sizeof(body_fonts) / sizeof(body_fonts[0]));
     if (title_font == NULL || body_font == NULL) {
         if (title_font != NULL) {
             XFreeFont(dpy, title_font);
@@ -237,6 +384,25 @@ int sd_x11_permission_prompt(sd_context_t *ctx, const char *title, const char *m
         sd_error_set(err, SD_ECODE_INTERNAL_ERROR, "Cannot load an X font for the permission dialog.");
         return SD_ERR;
     }
+
+#ifdef SD_HAVE_XFT
+    XftFont *xft_title_font = dlg_open_xft_font(dpy, screen, "sans:bold:size=13", "sans-13:bold");
+    XftFont *xft_body_font = dlg_open_xft_font(dpy, screen, "sans:size=11", "sans-11");
+    bool xft_fonts_ok = xft_title_font != NULL && xft_body_font != NULL;
+    if (!xft_fonts_ok) {
+        if (xft_title_font != NULL) {
+            XftFontClose(dpy, xft_title_font);
+            xft_title_font = NULL;
+        }
+        if (xft_body_font != NULL) {
+            XftFontClose(dpy, xft_body_font);
+            xft_body_font = NULL;
+        }
+    }
+    XftColor xft_colors[5];
+    bool xft_colors_ok = xft_fonts_ok && dlg_xft_alloc_colors(dpy, screen, cmap, xft_colors);
+    XftDraw *xft_draw = NULL;
+#endif
 
     int sw = DisplayWidth(dpy, screen);
     int sh = DisplayHeight(dpy, screen);
@@ -281,6 +447,15 @@ int sd_x11_permission_prompt(sd_context_t *ctx, const char *title, const char *m
     if (occurred || win == None) {
         sd_x11_error_from_trap(err, &trap, SD_ECODE_INTERNAL_ERROR,
                                "XCreateWindow (permission dialog)");
+#ifdef SD_HAVE_XFT
+        if (xft_fonts_ok) {
+            XftFontClose(dpy, xft_title_font);
+            XftFontClose(dpy, xft_body_font);
+        }
+        if (xft_colors_ok) {
+            dlg_xft_free_colors(dpy, screen, cmap, xft_colors);
+        }
+#endif
         XFreeFont(dpy, title_font);
         XFreeFont(dpy, body_font);
         return SD_ERR;
@@ -304,6 +479,29 @@ int sd_x11_permission_prompt(sd_context_t *ctx, const char *title, const char *m
     style.deny_fg = deny_fg;
     style.border = border;
 
+#ifdef SD_HAVE_XFT
+    if (xft_fonts_ok && xft_colors_ok) {
+        xft_draw = XftDrawCreate(dpy, win, DefaultVisual(dpy, screen), cmap);
+    }
+    if (xft_draw != NULL) {
+        style.use_xft = true;
+        style.title_xft = xft_title_font;
+        style.body_xft = xft_body_font;
+        style.xft_draw = xft_draw;
+        memcpy(style.xft_colors, xft_colors, sizeof(xft_colors));
+    } else {
+        if (xft_fonts_ok) {
+            XftFontClose(dpy, xft_title_font);
+            XftFontClose(dpy, xft_body_font);
+            xft_fonts_ok = false;
+        }
+        if (xft_colors_ok) {
+            dlg_xft_free_colors(dpy, screen, cmap, xft_colors);
+            xft_colors_ok = false;
+        }
+    }
+#endif
+
     XStoreName(dpy, win, "FossDive permission request");
     Atom above = XInternAtom(dpy, "_NET_WM_STATE_ABOVE", False);
     if (above != None) {
@@ -313,10 +511,16 @@ int sd_x11_permission_prompt(sd_context_t *ctx, const char *title, const char *m
 
     /* Wrap the message so it fits the dialog body. */
     char lines[SD_DLG_MAX_LINES][SD_DLG_LINE_CHARS];
-    char body[640];
+    char body[2048];
     (void)snprintf(body, sizeof(body), "%s", message != NULL ? message : "");
-    int char_w = body_font->max_bounds.width > 0 ? body_font->max_bounds.width : 9;
-    int max_cols = (SD_DLG_W - 2 * SD_DLG_PAD) / char_w;
+    int max_cols = 68;
+#ifdef SD_HAVE_XFT
+    if (!style.use_xft)
+#endif
+    {
+        int char_w = body_font->max_bounds.width > 0 ? body_font->max_bounds.width : 9;
+        max_cols = (SD_DLG_W - 2 * SD_DLG_PAD) / char_w;
+    }
     int line_count = dlg_wrap(body, max_cols, lines, SD_DLG_MAX_LINES);
     const char *dlg_title = title != NULL && title[0] != '\0' ? title : "FossDive permission request";
 
@@ -337,18 +541,24 @@ int sd_x11_permission_prompt(sd_context_t *ctx, const char *title, const char *m
     int allow_x = SD_DLG_W - SD_DLG_PAD - SD_DLG_BTN_W;
     bool allow_hover = false;
     bool deny_hover = false;
-    dlg_draw(&style, dlg_title, lines, line_count, allow_hover, deny_hover);
 
     uint64_t deadline = 0;
     if (ctx->config.permission_timeout_seconds > 0) {
         deadline = sd_now_ms() + (uint64_t)ctx->config.permission_timeout_seconds * 1000u;
     }
+    int seconds_left = dlg_seconds_left(deadline);
+    dlg_draw(&style, dlg_title, lines, line_count, allow_hover, deny_hover, seconds_left);
 
     bool done = false;
     bool allow = false;
     bool timed = false;
 
     while (!done) {
+        int current_seconds = dlg_seconds_left(deadline);
+        if (current_seconds != seconds_left) {
+            seconds_left = current_seconds;
+            dlg_draw(&style, dlg_title, lines, line_count, allow_hover, deny_hover, seconds_left);
+        }
         while (XPending(dpy) > 0) {
             XEvent ev;
             XNextEvent(dpy, &ev);
@@ -356,7 +566,8 @@ int sd_x11_permission_prompt(sd_context_t *ctx, const char *title, const char *m
                 continue;
             }
             if (ev.type == Expose) {
-                dlg_draw(&style, dlg_title, lines, line_count, allow_hover, deny_hover);
+                dlg_draw(&style, dlg_title, lines, line_count, allow_hover, deny_hover,
+                         seconds_left);
             } else if (ev.type == MotionNotify) {
                 bool over_allow = dlg_point_in(ev.xmotion.x, ev.xmotion.y, allow_x, SD_DLG_BTN_Y,
                                                SD_DLG_BTN_W, SD_DLG_BTN_H);
@@ -365,7 +576,8 @@ int sd_x11_permission_prompt(sd_context_t *ctx, const char *title, const char *m
                 if (over_allow != allow_hover || over_deny != deny_hover) {
                     allow_hover = over_allow;
                     deny_hover = over_deny;
-                    dlg_draw(&style, dlg_title, lines, line_count, allow_hover, deny_hover);
+                    dlg_draw(&style, dlg_title, lines, line_count, allow_hover, deny_hover,
+                             seconds_left);
                 }
             } else if (ev.type == ButtonPress) {
                 if (dlg_point_in(ev.xbutton.x, ev.xbutton.y, allow_x, SD_DLG_BTN_Y, SD_DLG_BTN_W,
@@ -431,6 +643,14 @@ int sd_x11_permission_prompt(sd_context_t *ctx, const char *title, const char *m
         XSetInputFocus(dpy, prev_focus, RevertToPointerRoot, CurrentTime);
         (void)sd_x11_trap_end(dpy, &trap);
     }
+#ifdef SD_HAVE_XFT
+    if (style.use_xft) {
+        XftDrawDestroy(xft_draw);
+        XftFontClose(dpy, xft_title_font);
+        XftFontClose(dpy, xft_body_font);
+        dlg_xft_free_colors(dpy, screen, cmap, xft_colors);
+    }
+#endif
     sd_x11_trap_begin(&trap);
     if (style.gc != NULL) {
         XFreeGC(dpy, style.gc);

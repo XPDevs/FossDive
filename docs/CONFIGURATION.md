@@ -18,7 +18,12 @@ Keys and values are trimmed. Unknown keys and invalid values are errors.
 # ~/.config/fossdive/config.ini
 virtual_cursor = true
 virtual_cursor_idle_ms = 6000
+permission_policy = standard
+permission_allow_windows = Trusted Editor
+permission_deny_windows = Online Banking
 permission_timeout_seconds = 120
+audit_log = ~/.local/state/fossdive/audit.jsonl
+allow_launch = true
 screenshot_format = jpeg
 screenshot_quality = 80
 ```
@@ -30,6 +35,10 @@ screenshot_quality = 80
 | Key | Values | Default |
 | --- | --- | --- |
 | `backend` | `auto`, `x11`, `wayland` | `auto` |
+
+`auto` prefers X11 when `DISPLAY` is set and uses the Wayland portal backend
+otherwise. The Wayland backend needs `libdbus-1` at build time and a running
+xdg-desktop-portal at runtime.
 | `log_level` | `debug`, `info`, `warn`, `error`, `off` | `info` |
 | `log_file` | file path; empty = stderr | empty |
 
@@ -64,8 +73,27 @@ screenshot_quality = 80
 | `allow_window_control` | bool | `true` |
 | `allow_close` | bool | `true` |
 | `require_confirmation_close` | bool | `true` |
+| `permission_policy` | `standard`, `all_input`, `strict` | `standard` |
+| `permission_allow_windows` | comma-separated title/class substrings | empty |
+| `permission_deny_windows` | comma-separated title/class substrings | empty |
+| `permission_timeout_seconds` | 0..86400 (0 = wait forever) | `120` |
+| `audit_log` | JSONL file path; empty = off | empty |
+| `allow_launch` | bool | `true` |
 
 Booleans accept `true`/`false`, `yes`/`no`, `on`/`off`, `1`/`0`.
+
+`permission_policy` controls when prompts appear: `standard` uses explicit
+`approval` text, window lists and sensitive keywords; `all_input` also gates
+every mouse and keyboard action; `strict` also gates window control, window
+close, screenshots, clipboard access, launch and open URL. See
+[PERMISSIONS.md](PERMISSIONS.md).
+
+`permission_allow_windows` suppresses keyword prompts for matching window
+titles or classes. `permission_deny_windows` always prompts for matching
+windows. Matching is case-insensitive substring matching.
+
+`audit_log` appends one JSON object per permission decision to the given file.
+`allow_launch` controls `launch_app` and `open_url`.
 
 ### Agent cursor
 
@@ -88,16 +116,17 @@ is empty, `assets/cursor.png` and the system data paths are searched. See
 | Key | Values | Default |
 | --- | --- | --- |
 | `permission_keywords` | comma-separated text | `pay,payment,checkout,purchase,buy now,place order,submit order,send email,send message,send,delete,remove,transfer,donate,confirm payment,log out,sign out,unsubscribe` |
-| `permission_timeout_seconds` | 0..86400 (0 = wait forever) | `120` |
 
-Matching is case-insensitive against the active window title. See
+Matching is case-insensitive against the active window title and class. See
 [PERMISSIONS.md](PERMISSIONS.md).
 
 ## Environment variables
 
 | Variable | Used for |
 | --- | --- |
-| `DISPLAY` | X11 display to connect to |
+| `DISPLAY` | X11 display to connect to; when set, `auto` prefers X11 |
+| `WAYLAND_DISPLAY` | Wayland display name; reported in status and used to detect Wayland |
+| `DBUS_SESSION_BUS_ADDRESS` | Session bus used by the Wayland portal backend |
 | `XDG_CONFIG_HOME` | Base directory for the user configuration file |
 | `HOME` | Fallback base directory for the user configuration file |
 | `XDG_SESSION_TYPE` | Reported in status; detects Wayland/XWayland |
