@@ -25,10 +25,31 @@ PKGS := x11 xtst xrandr xext xcomposite json-c libpng libjpeg
 PKG_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(PKGS))
 PKG_LIBS := $(shell $(PKG_CONFIG) --libs $(PKGS)) -lm
 
+# Optional Xft support gives the permission dialog UTF-8 text and scalable fonts.
+# Xft depends on fontconfig; the dialog calls FcFini() at exit.
+XFT_CFLAGS := $(shell $(PKG_CONFIG) --cflags xft 2>/dev/null)
+XFT_LIBS := $(shell $(PKG_CONFIG) --libs xft 2>/dev/null)
+XFT_DEFINE :=
+ifneq ($(strip $(XFT_LIBS)),)
+PKG_CFLAGS += $(XFT_CFLAGS)
+PKG_LIBS += $(XFT_LIBS) -lfontconfig
+XFT_DEFINE := -DSD_HAVE_XFT
+endif
+
+# Optional native Wayland backend through xdg-desktop-portal (libdbus-1).
+DBUS_CFLAGS := $(shell $(PKG_CONFIG) --cflags dbus-1 2>/dev/null)
+DBUS_LIBS := $(shell $(PKG_CONFIG) --libs dbus-1 2>/dev/null)
+WAYLAND_DEFINE :=
+ifneq ($(strip $(DBUS_LIBS)),)
+PKG_CFLAGS += $(DBUS_CFLAGS)
+PKG_LIBS += $(DBUS_LIBS)
+WAYLAND_DEFINE := -DSD_HAVE_WAYLAND
+endif
+
 BASE_CFLAGS := -std=c17 -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes \
 	-Wmissing-prototypes -Wformat=2 -Wundef -Wpointer-arith -Wwrite-strings \
 	-Wredundant-decls -Wold-style-definition -Werror
-ALL_CPPFLAGS := $(CPPFLAGS) -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Iinclude -Isrc
+ALL_CPPFLAGS := $(CPPFLAGS) -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 $(XFT_DEFINE) $(WAYLAND_DEFINE) -Iinclude -Isrc
 
 ifeq ($(BUILD),debug)
 MODE_CFLAGS := -O0 -g3 -DDEBUG -fno-omit-frame-pointer

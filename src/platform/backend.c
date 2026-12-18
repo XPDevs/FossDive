@@ -14,10 +14,14 @@ const sd_backend_ops_t *sd_backend_select(const char *requested, sd_error_t *err
     const char *choice = (requested != NULL && requested[0] != '\0') ? requested : "auto";
 
     if (strcmp(choice, "wayland") == 0) {
-        sd_error_set(err, SD_ECODE_BACKEND_UNAVAILABLE,
-                     "The Wayland backend is not implemented in this build. Use an X11 session, "
-                     "or run FossDive with XWayland and X11 applications.");
-        return NULL;
+        const sd_backend_ops_t *wayland = sd_backend_wayland();
+        if (wayland == NULL) {
+            sd_error_set(err, SD_ECODE_BACKEND_UNAVAILABLE,
+                         "The Wayland backend is not available in this build. Install libdbus-1 "
+                         "development files and rebuild, or use an X11 session.");
+            return NULL;
+        }
+        return wayland;
     }
     if (strcmp(choice, "x11") == 0) {
         if (!env_set("DISPLAY")) {
@@ -39,10 +43,14 @@ const sd_backend_ops_t *sd_backend_select(const char *requested, sd_error_t *err
     if (env_set("WAYLAND_DISPLAY") || env_set("XDG_SESSION_TYPE")) {
         const char *type = getenv("XDG_SESSION_TYPE");
         if ((type != NULL && sd_strcasecmp_ascii(type, "wayland") == 0) || env_set("WAYLAND_DISPLAY")) {
+            const sd_backend_ops_t *wayland = sd_backend_wayland();
+            if (wayland != NULL) {
+                return wayland;
+            }
             sd_error_set(err, SD_ECODE_BACKEND_UNAVAILABLE,
                          "A native Wayland session was detected and DISPLAY is not set. The "
-                         "Wayland backend is not implemented in this build. Start an X11 session "
-                         "(for example, Linux Mint Cinnamon on X11).");
+                         "Wayland backend is not available in this build (install libdbus-1 "
+                         "development files and rebuild), or start an X11 session.");
             return NULL;
         }
     }
@@ -64,6 +72,10 @@ static void detect_session(sd_context_t *ctx)
     bool unknown_with_wayland_display =
         (type == NULL || type[0] == '\0') && env_set("WAYLAND_DISPLAY");
     ctx->xwayland = explicit_wayland || unknown_with_wayland_display;
+    if (ctx->ops != NULL && ctx->ops->name != NULL && strcmp(ctx->ops->name, "wayland") == 0) {
+        /* The native portal backend is not XWayland compatibility mode. */
+        ctx->xwayland = false;
+    }
 }
 
 int sd_context_open(const sd_config_t *config, sd_context_t **out, sd_error_t *err)
@@ -96,18 +108,25 @@ int sd_context_open(const sd_config_t *config, sd_context_t **out, sd_error_t *e
     }
 
     if (ctx->config.virtual_cursor) {
-        sd_error_t vc_err;
-        sd_error_clear(&vc_err);
-        if (sd_virtual_cursor_set_enabled(ctx, true, &vc_err) != SD_OK) {
-            sd_error_copy(err, &vc_err);
-            if (ops->close != NULL) {
-                ops->close(ctx);
+        if ((ctx->capabilities & SD_CAP_VIRTUAL_CURSOR) != 0) {
+            sd_error_t vc_err;
+            sd_error_clear(&vc_err);
+            if (sd_virtual_cursor_set_enabled(ctx, true, &vc_err) != SD_OK) {
+                sd_error_copy(err, &vc_err);
+                if (ops->close != NULL) {
+                    ops->close(ctx);
+                }
+                if (ctx->displays.items != NULL) {
+                    sd_displays_free(&ctx->displays);
+                }
+                free(ctx);
+                return SD_ERR;
             }
-            if (ctx->displays.items != NULL) {
-                sd_displays_free(&ctx->displays);
-            }
-            free(ctx);
-            return SD_ERR;
+        } else {
+            SD_LOGW("The %s backend does not support the virtual cursor; continuing without it.",
+                    ops->name != NULL ? ops->name : "selected");
+            ctx->virtual_cursor = false;
+            ctx->config.virtual_cursor = false;
         }
     }
 

@@ -219,6 +219,7 @@ static int fill_window_info(sd_context_t *ctx, Window win, sd_window_info_t *inf
     info->minimized = state_has(states, state_count, x->atoms.net_wm_state_hidden);
     info->maximized = state_has(states, state_count, x->atoms.net_wm_state_maximized_vert) &&
                       state_has(states, state_count, x->atoms.net_wm_state_maximized_horz);
+    info->fullscreen = state_has(states, state_count, x->atoms.net_wm_state_fullscreen);
     free(states);
     return SD_OK;
 }
@@ -1037,4 +1038,367 @@ int sd_x11_window_close(sd_context_t *ctx, unsigned long id, bool *closed, sd_er
         }
         sd_sleep_ms(15);
     }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Restore, fullscreen and workspaces                                        */
+/* ------------------------------------------------------------------------- */
+
+static bool get_cardinal_property(sd_x11_t *x, Window win, Atom atom, long *out)
+{
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned char *data = NULL;
+    if (!get_property(x, win, atom, XA_CARDINAL, 1, &actual_type, &actual_format, &nitems,
+                      &data)) {
+        return false;
+    }
+    bool ok = actual_type == XA_CARDINAL && actual_format == 32 && nitems >= 1 && data != NULL;
+    if (ok && out != NULL) {
+        *out = (long)((unsigned long *)data)[0];
+    }
+    if (data != NULL) {
+        XFree(data);
+    }
+    return ok;
+}
+
+static bool window_has_state(sd_x11_t *x, Window win, Atom state, bool *gone)
+{
+    if (gone != NULL) {
+        *gone = false;
+    }
+    XWindowAttributes attrs;
+    sd_xtrap_t trap;
+    sd_x11_trap_begin(&trap);
+    Status ok = XGetWindowAttributes(x->dpy, win, &attrs);
+    int occurred = sd_x11_trap_end(x->dpy, &trap);
+    if (!ok || occurred) {
+        if (gone != NULL && occurred &&
+            (trap.error_code == BadWindow || trap.error_code == BadDrawable)) {
+            *gone = true;
+        }
+        return false;
+    }
+    Atom *states = NULL;
+    size_t count = 0;
+    (void)get_wm_states(x, win, &states, &count);
+    bool has = state_has(states, count, state);
+    free(states);
+    return has;
+}
+
+int sd_x11_window_restore(sd_context_t *ctx, unsigned long id, sd_error_t *err)
+{
+    sd_x11_t *x = sd_x11_platform(ctx);
+    Window win = (Window)id;
+    XWindowAttributes attrs;
+    if (get_attrs(ctx, win, &attrs, err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (!ewmh_has_wm(x) || !ewmh_supported(x, x->atoms.net_wm_state)) {
+        sd_error_set(err, SD_ECODE_CAPABILITY_UNSUPPORTED,
+                     "Restore needs an EWMH-compatible window manager; none was detected.");
+        return SD_ERR;
+    }
+
+    bool gone = false;
+    bool maximized = window_is_maximized(x, win, &gone);
+    if (gone) {
+        sd_error_set(err, SD_ECODE_WINDOW_NOT_FOUND, "Window 0x%lx no longer exists.", id);
+        return SD_ERR;
+    }
+    bool fullscreen = window_has_state(x, win, x->atoms.net_wm_state_fullscreen, &gone);
+    if (gone) {
+        sd_error_set(err, SD_ECODE_WINDOW_NOT_FOUND, "Window 0x%lx no longer exists.", id);
+        return SD_ERR;
+    }
+    bool minimized = window_is_minimized(x, win, &gone);
+    if (gone) {
+        sd_error_set(err, SD_ECODE_WINDOW_NOT_FOUND, "Window 0x%lx no longer exists.", id);
+        return SD_ERR;
+    }
+    if (!maximized && !fullscreen && !minimized) {
+        return SD_OK;
+    }
+
+    if (maximized || fullscreen) {
+        if (!send_ewmh_message(x, win, x->atoms.net_wm_state, 0,
+                               (long)x->atoms.net_wm_state_maximized_vert,
+                               (long)x->atoms.net_wm_state_maximized_horz, 2, 0)) {
+            sd_error_set(err, SD_ECODE_WINDOW_OPERATION_FAILED,
+                         "Failed to send the _NET_WM_STATE restore request.");
+            return SD_ERR;
+        }
+        if (fullscreen &&
+            !send_ewmh_message(x, win, x->atoms.net_wm_state, 0,
+                               (long)x->atoms.net_wm_state_fullscreen, 0, 2, 0)) {
+            sd_error_set(err, SD_ECODE_WINDOW_OPERATION_FAILED,
+                         "Failed to send the _NET_WM_STATE fullscreen restore request.");
+            return SD_ERR;
+        }
+    }
+    if (minimized) {
+        if (ewmh_supported(x, x->atoms.net_active_window)) {
+            (void)send_ewmh_message(x, win, x->atoms.net_active_window, 2, (long)CurrentTime, 0,
+                                    0, 0);
+        } else {
+            sd_xtrap_t trap;
+            sd_x11_trap_begin(&trap);
+            XMapRaised(x->dpy, win);
+            (void)sd_x11_trap_end(x->dpy, &trap);
+        }
+    }
+
+    uint64_t deadline = sd_now_ms() + 900u;
+    for (;;) {
+        bool is_gone = false;
+        bool still_max = window_is_maximized(x, win, &is_gone);
+        if (is_gone) {
+            sd_error_set(err, SD_ECODE_WINDOW_NOT_FOUND, "Window 0x%lx no longer exists.", id);
+            return SD_ERR;
+        }
+        bool still_full =
+            window_has_state(x, win, x->atoms.net_wm_state_fullscreen, &is_gone);
+        if (is_gone) {
+            sd_error_set(err, SD_ECODE_WINDOW_NOT_FOUND, "Window 0x%lx no longer exists.", id);
+            return SD_ERR;
+        }
+        bool still_min = window_is_minimized(x, win, &is_gone);
+        if (is_gone) {
+            sd_error_set(err, SD_ECODE_WINDOW_NOT_FOUND, "Window 0x%lx no longer exists.", id);
+            return SD_ERR;
+        }
+        if (!still_max && !still_full && !still_min) {
+            return SD_OK;
+        }
+        if (sd_now_ms() >= deadline) {
+            break;
+        }
+        sd_sleep_ms(15);
+    }
+    sd_error_set(err, SD_ECODE_WINDOW_OPERATION_FAILED,
+                 "The window manager did not restore window 0x%lx.", id);
+    return SD_ERR;
+}
+
+int sd_x11_window_fullscreen(sd_context_t *ctx, unsigned long id, bool fullscreen,
+                             sd_error_t *err)
+{
+    sd_x11_t *x = sd_x11_platform(ctx);
+    Window win = (Window)id;
+    XWindowAttributes attrs;
+    if (get_attrs(ctx, win, &attrs, err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (!ewmh_has_wm(x) || !ewmh_supported(x, x->atoms.net_wm_state)) {
+        sd_error_set(err, SD_ECODE_CAPABILITY_UNSUPPORTED,
+                     "Fullscreen needs an EWMH-compatible window manager; none was detected.");
+        return SD_ERR;
+    }
+    bool gone = false;
+    bool current = window_has_state(x, win, x->atoms.net_wm_state_fullscreen, &gone);
+    if (gone) {
+        sd_error_set(err, SD_ECODE_WINDOW_NOT_FOUND, "Window 0x%lx no longer exists.", id);
+        return SD_ERR;
+    }
+    if (current == fullscreen) {
+        return SD_OK;
+    }
+    if (!send_ewmh_message(x, win, x->atoms.net_wm_state, fullscreen ? 1 : 0,
+                           (long)x->atoms.net_wm_state_fullscreen, 0, 2, 0)) {
+        sd_error_set(err, SD_ECODE_WINDOW_OPERATION_FAILED,
+                     "Failed to send the _NET_WM_STATE fullscreen request.");
+        return SD_ERR;
+    }
+    uint64_t deadline = sd_now_ms() + 900u;
+    for (;;) {
+        bool is_gone = false;
+        bool now = window_has_state(x, win, x->atoms.net_wm_state_fullscreen, &is_gone);
+        if (is_gone) {
+            sd_error_set(err, SD_ECODE_WINDOW_NOT_FOUND, "Window 0x%lx no longer exists.", id);
+            return SD_ERR;
+        }
+        if (now == fullscreen) {
+            return SD_OK;
+        }
+        if (sd_now_ms() >= deadline) {
+            break;
+        }
+        sd_sleep_ms(15);
+    }
+    sd_error_set(err, SD_ECODE_WINDOW_OPERATION_FAILED,
+                 "The window manager did not change the fullscreen state of window 0x%lx.", id);
+    return SD_ERR;
+}
+
+int sd_x11_workspace_list(sd_context_t *ctx, sd_workspace_list_t *list, sd_error_t *err)
+{
+    sd_x11_t *x = sd_x11_platform(ctx);
+    if (list == NULL) {
+        sd_error_set(err, SD_ECODE_INTERNAL_ERROR, "No workspace list was provided.");
+        return SD_ERR;
+    }
+    memset(list, 0, sizeof(*list));
+    if (!ewmh_has_wm(x)) {
+        sd_error_set(err, SD_ECODE_CAPABILITY_UNSUPPORTED,
+                     "Workspaces need an EWMH-compatible window manager; none was detected.");
+        return SD_ERR;
+    }
+    long count = 1;
+    long current = 0;
+    if (!get_cardinal_property(x, x->root, x->atoms.net_number_of_desktops, &count) ||
+        count < 1) {
+        count = 1;
+    }
+    if (count > 64) {
+        count = 64;
+    }
+    if (!get_cardinal_property(x, x->root, x->atoms.net_current_desktop, &current)) {
+        current = 0;
+    }
+    if (current < 0) {
+        current = 0;
+    }
+    if (current >= count) {
+        current = count - 1;
+    }
+
+    char **names = sd_calloc((size_t)count, sizeof(char *));
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned char *data = NULL;
+    if (get_property(x, x->root, x->atoms.net_desktop_names, AnyPropertyType, 65536,
+                     &actual_type, &actual_format, &nitems, &data) &&
+        actual_format == 8 && data != NULL && nitems > 0) {
+        size_t pos = 0;
+        long index = 0;
+        while (pos < nitems && index < count) {
+            size_t start = pos;
+            while (pos < nitems && data[pos] != '\0') {
+                pos++;
+            }
+            size_t length = pos - start;
+            if (pos < nitems) {
+                pos++;
+            }
+            names[index++] = sd_utf8_sanitize_copy((const char *)data + start, length);
+        }
+    }
+    if (data != NULL) {
+        XFree(data);
+    }
+
+    list->items = sd_calloc((size_t)count, sizeof(*list->items));
+    list->count = (size_t)count;
+    list->current = (int)current;
+    for (long i = 0; i < count; i++) {
+        list->items[i].index = (int)i;
+        list->items[i].current = i == current;
+        if (names[i] != NULL && names[i][0] != '\0') {
+            list->items[i].name = names[i];
+        } else {
+            free(names[i]);
+            char fallback[64];
+            (void)snprintf(fallback, sizeof(fallback), "Workspace %ld", i + 1);
+            list->items[i].name = sd_strdup(fallback);
+        }
+    }
+    free(names);
+    return SD_OK;
+}
+
+int sd_x11_workspace_switch(sd_context_t *ctx, int index, sd_error_t *err)
+{
+    sd_x11_t *x = sd_x11_platform(ctx);
+    if (!ewmh_has_wm(x)) {
+        sd_error_set(err, SD_ECODE_CAPABILITY_UNSUPPORTED,
+                     "Workspaces need an EWMH-compatible window manager; none was detected.");
+        return SD_ERR;
+    }
+    long count = 1;
+    long current = 0;
+    if (!get_cardinal_property(x, x->root, x->atoms.net_number_of_desktops, &count) ||
+        count < 1) {
+        count = 1;
+    }
+    if (index < 0 || index >= count) {
+        sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
+                     "Workspace index must be between 0 and %ld.", count - 1);
+        return SD_ERR;
+    }
+    if (!get_cardinal_property(x, x->root, x->atoms.net_current_desktop, &current)) {
+        current = 0;
+    }
+    if (current == index) {
+        return SD_OK;
+    }
+    if (!send_ewmh_message(x, x->root, x->atoms.net_current_desktop, index,
+                           (long)CurrentTime, 0, 0, 0)) {
+        sd_error_set(err, SD_ECODE_WINDOW_OPERATION_FAILED,
+                     "Failed to send the _NET_CURRENT_DESKTOP request.");
+        return SD_ERR;
+    }
+    uint64_t deadline = sd_now_ms() + 900u;
+    for (;;) {
+        long now = current;
+        if (get_cardinal_property(x, x->root, x->atoms.net_current_desktop, &now) &&
+            now == index) {
+            return SD_OK;
+        }
+        if (sd_now_ms() >= deadline) {
+            break;
+        }
+        sd_sleep_ms(15);
+    }
+    sd_error_set(err, SD_ECODE_WINDOW_OPERATION_FAILED,
+                 "The window manager did not switch to workspace %d.", index);
+    return SD_ERR;
+}
+
+int sd_x11_window_move_to_workspace(sd_context_t *ctx, unsigned long id, int index,
+                                    sd_error_t *err)
+{
+    sd_x11_t *x = sd_x11_platform(ctx);
+    Window win = (Window)id;
+    XWindowAttributes attrs;
+    if (get_attrs(ctx, win, &attrs, err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (!ewmh_has_wm(x)) {
+        sd_error_set(err, SD_ECODE_CAPABILITY_UNSUPPORTED,
+                     "Workspaces need an EWMH-compatible window manager; none was detected.");
+        return SD_ERR;
+    }
+    long count = 1;
+    if (!get_cardinal_property(x, x->root, x->atoms.net_number_of_desktops, &count) ||
+        count < 1) {
+        count = 1;
+    }
+    if (index < 0 || index >= count) {
+        sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
+                     "Workspace index must be between 0 and %ld.", count - 1);
+        return SD_ERR;
+    }
+    if (!send_ewmh_message(x, win, x->atoms.net_wm_desktop, index, 2, 0, 0, 0)) {
+        sd_error_set(err, SD_ECODE_WINDOW_OPERATION_FAILED,
+                     "Failed to send the _NET_WM_DESKTOP request.");
+        return SD_ERR;
+    }
+    uint64_t deadline = sd_now_ms() + 900u;
+    for (;;) {
+        long now = -1;
+        if (get_cardinal_property(x, win, x->atoms.net_wm_desktop, &now) && now == index) {
+            return SD_OK;
+        }
+        if (sd_now_ms() >= deadline) {
+            break;
+        }
+        sd_sleep_ms(15);
+    }
+    sd_error_set(err, SD_ECODE_WINDOW_OPERATION_FAILED,
+                 "The window manager did not move window 0x%lx to workspace %d.", id, index);
+    return SD_ERR;
 }

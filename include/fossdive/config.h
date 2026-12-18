@@ -37,7 +37,12 @@ typedef struct sd_config {
     int virtual_cursor_idle_ms;       /* hide the agent cursor after this idle time (0 = never) */
     char cursor_asset[SD_PATH_MAX];   /* PNG image for the agent cursor arrow; empty = search default paths */
     char permission_keywords[1024];   /* comma-separated sensitive title keywords */
+    char permission_policy[16];       /* "standard", "all_input" or "strict" */
+    char permission_allow_windows[512]; /* comma-separated trusted title/class substrings */
+    char permission_deny_windows[512];  /* comma-separated title/class substrings that always prompt */
     int permission_timeout_seconds;   /* 0 = wait for the user without a limit */
+    char audit_log[SD_PATH_MAX];      /* JSONL audit log path; empty = off */
+    bool allow_launch;                /* launch_app and open_url actions */
 } sd_config_t;
 
 void sd_config_defaults(sd_config_t *cfg);

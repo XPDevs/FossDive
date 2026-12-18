@@ -10,11 +10,12 @@ A request is a JSON object with these required fields:
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `id` | string or number | Echoed in the response; use it to match responses |
+| `id` | string or number | Request id, echoed in the response; use it to match responses |
 | `action` | string | Lower snake_case action name (at most 47 characters) |
 
 All other fields are action parameters and sit at the top level of the object.
-Unknown fields are rejected with `INVALID_PARAMETER`.
+Unknown fields are rejected with `INVALID_PARAMETER`. Window actions use the
+field `window_id` for the window; `id` is always the request id.
 
 ```json
 {"id":3,"action":"mouse_move","x":742,"y":386}
@@ -55,7 +56,7 @@ and `success: false`:
 | Action | Fields | Response |
 | --- | --- | --- |
 | `screen_info`, `displays` | none | `displays[]`, `virtual_desktop` |
-| `screenshot` | `output` (string), `image_format` (`png`/`jpeg`), `quality` (1-100), `compression` (0-9), `display` (id), `window` (XID), `region` (`{x,y,width,height}`), `max_width`, `max_height`, `skip_if_unchanged` (bool) | `image_path`, `format`, `width`, `height`, `source_width`, `source_height`, `bytes`, `changed`, `skipped`, `target`, `displays`, `virtual_desktop` |
+| `screenshot` | `output` (string), `image_format` (`png`/`jpeg`), `quality` (1-100), `compression` (0-9), `display` (id), `window` (XID, X11 only), `region` (`{x,y,width,height}`), `max_width`, `max_height`, `skip_if_unchanged` (bool), `approval` | `image_path`, `format`, `width`, `height`, `source_width`, `source_height`, `bytes`, `changed`, `skipped`, `target`, `displays`, `virtual_desktop` |
 | `cursor_position` | none | `x`, `y`, `screen`, `display`; with the virtual cursor also `virtual: true` and `pointer: {x,y}` (real pointer) |
 
 Only one of `display`, `window` or `region` may be given. A zero-sized region
@@ -99,18 +100,21 @@ validation fails.
 | --- | --- | --- |
 | `windows` | none | `count`, `windows[]` |
 | `active_window` | none | `window` (or null) |
-| `window_info` | `id` | `window` |
-| `window_focus` | `id` | `window` |
-| `window_move` | `id`, `x`, `y` | `window` |
-| `window_resize` | `id`, `width`, `height` | `window` |
-| `window_minimize` | `id` | `window` |
-| `window_maximize` | `id` | `window` |
-| `window_close` | `id`, `confirm` (bool) | `window_id`, `closed` |
+| `window_info` | `window_id` | `window` |
+| `window_focus` | `window_id`, `approval` | `window` |
+| `window_move` | `window_id`, `x`, `y`, `approval` | `window` |
+| `window_resize` | `window_id`, `width`, `height`, `approval` | `window` |
+| `window_minimize` | `window_id`, `approval` | `window` |
+| `window_maximize` | `window_id`, `approval` | `window` |
+| `window_restore` | `window_id`, `approval` | `window` |
+| `window_fullscreen` | `window_id`, `fullscreen` (bool, default true), `approval` | `window` |
+| `window_close` | `window_id`, `confirm` (bool), `approval` | `window_id`, `close_requested`, `closed` |
 
 A window object has `id`, `title`, `class`, `x`, `y`, `width`, `height`,
-`minimized` and `maximized`. `window_close` needs `confirm: true` when
-`require_confirmation_close` is enabled (the default); otherwise it returns
-`CONFIRMATION_REQUIRED`.
+`minimized`, `maximized` and `fullscreen`. `window_id` accepts a decimal
+string, a `0x`-prefixed string or a JSON integer. `window_close` needs
+`confirm: true` when `require_confirmation_close` is enabled (the default);
+otherwise it returns `CONFIRMATION_REQUIRED`.
 
 ### Agent cursor and permissions
 
@@ -118,6 +122,35 @@ A window object has `id`, `title`, `class`, `x`, `y`, `width`, `height`,
 | --- | --- | --- |
 | `virtual_cursor` | `show` (bool), `x`, `y` (both or neither) | `enabled`, `visible`, `position`, `pointer` |
 | `request_permission` | `reason` (string) | `reason`, `granted`, `timed_out` |
+
+Permission policy, trusted/deny window lists and audit logging are configured
+with `permission_policy`, `permission_allow_windows`,
+`permission_deny_windows` and `audit_log`. See [PERMISSIONS.md](PERMISSIONS.md).
+
+### Clipboard, waits, launch and workspaces
+
+| Action | Fields | Response |
+| --- | --- | --- |
+| `clipboard_get` | `approval` | `text`, `characters`, `bytes` |
+| `clipboard_set` | `text` (UTF-8, at most 1 MiB), `approval` | `set`, `characters`, `bytes` |
+| `wait_for_window` | `title`, `class` (at least one non-empty), `timeout_ms` (1..600000, default 5000), `interval_ms` (10..5000, default 100) | `window`, `waited_ms` |
+| `wait_for_screen_change` | `region` (`{x,y,width,height}`), `timeout_ms`, `interval_ms` | `changed`, `waited_ms`, `width`, `height`, `region` |
+| `launch_app` | `command` (string, no shell), `args` (array of strings, at most 32), `approval` | `launched`, `command`, `arguments` |
+| `open_url` | `url` (`http://`, `https://` or `mailto:`), `approval` | `opened`, `url` |
+| `workspaces` | none | `count`, `current`, `workspaces[]` |
+| `workspace_switch` | `index`, `approval` | `switched`, `workspace` |
+| `window_move_to_workspace` | `window_id`, `index`, `approval` | `moved`, `window_id`, `workspace` |
+
+`clipboard_set` text must be valid UTF-8. Clipboard access needs
+`wl-clipboard` on the Wayland backend and is not available if the backend has
+no clipboard capability. `wait_for_window` matches title and class
+case-insensitively by substring and returns `ACTION_TIMEOUT` when no window
+matches in time. `wait_for_screen_change` captures the region as a baseline,
+then returns when pixels change or `ACTION_TIMEOUT` occurs.
+`launch_app` and `open_url` are disabled when `allow_launch = false`; they
+return `LAUNCH_FAILED` when the command cannot be executed. `workspaces` needs
+an EWMH-compatible window manager on X11 and returns
+`CAPABILITY_UNSUPPORTED` on the Wayland portal backend.
 
 `virtual_cursor` with `show: true` enables the agent cursor and shows it at its
 current position, or moves it to `x`,`y` with smooth animation. `show: false`
@@ -165,6 +198,7 @@ agent cursor before the response is sent.
 | `WINDOW_NOT_FOUND` | Window does not exist |
 | `WINDOW_NOT_VIEWABLE` | Window is not viewable |
 | `WINDOW_OPERATION_FAILED` | Window manager did not complete the request |
+| `LAUNCH_FAILED` | `launch_app` could not execute the command |
 | `DISPLAY_UNAVAILABLE` | Cannot connect to the display |
 | `BACKEND_UNAVAILABLE` | Requested backend is not available |
 | `CAPABILITY_UNSUPPORTED` | Backend lacks a needed feature |

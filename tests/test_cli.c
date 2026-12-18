@@ -64,6 +64,14 @@ static void test_help_and_version(void)
     CHECK(strstr(r.out, "--mouse-move") != NULL);
     CHECK(strstr(r.out, "--keyboard-hotkey") != NULL);
     CHECK(strstr(r.out, "--window-close") != NULL);
+    CHECK(strstr(r.out, "--window-restore") != NULL);
+    CHECK(strstr(r.out, "--window-fullscreen") != NULL);
+    CHECK(strstr(r.out, "--clipboard-get") != NULL);
+    CHECK(strstr(r.out, "--wait-window") != NULL);
+    CHECK(strstr(r.out, "--wait-screen-change") != NULL);
+    CHECK(strstr(r.out, "--launch-app") != NULL);
+    CHECK(strstr(r.out, "--open-url") != NULL);
+    CHECK(strstr(r.out, "--workspaces") != NULL);
     CHECK(strstr(r.out, "--session") != NULL);
     CHECK_STR(r.err, "");
     test_result_free(&r);
@@ -201,6 +209,42 @@ static void test_usage_errors(void)
         json_object_put(obj);
     }
     test_result_free(&r);
+
+    r = test_fossdive(NULL, "--wait-class", "Editor", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 2);
+    obj = test_parse_json(&r, "wait class without wait window");
+    if (obj != NULL) {
+        CHECK_STR(test_error_code(obj), "INVALID_ARGUMENTS");
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+
+    r = test_fossdive(NULL, "--timeout-ms", "100", "--windows", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 2);
+    obj = test_parse_json(&r, "timeout without wait action");
+    if (obj != NULL) {
+        CHECK_STR(test_error_code(obj), "INVALID_ARGUMENTS");
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+
+    r = test_fossdive(NULL, "--approval", "ok", "--status", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 2);
+    obj = test_parse_json(&r, "approval without action");
+    if (obj != NULL) {
+        CHECK_STR(test_error_code(obj), "INVALID_ARGUMENTS");
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+
+    r = test_fossdive(NULL, "--window-move-to-workspace", "12345", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 2);
+    obj = test_parse_json(&r, "move to workspace missing index");
+    if (obj != NULL) {
+        CHECK_STR(test_error_code(obj), "INVALID_ARGUMENTS");
+        json_object_put(obj);
+    }
+    test_result_free(&r);
 }
 
 static void test_status(void)
@@ -228,11 +272,19 @@ static void test_status(void)
         CHECK(field_bool(caps, "window_info", true));
         CHECK(field_bool(caps, "window_control", true));
         CHECK(field_bool(caps, "window_close", true));
+        CHECK(field_bool(caps, "clipboard", true));
+        CHECK(field_bool(caps, "workspaces", true));
+        CHECK(field_bool(caps, "launch", true));
         json_object *perms = field(obj, "permissions");
         CHECK(field_bool(perms, "input", true));
         CHECK(field_bool(perms, "window_control", true));
         CHECK(field_bool(perms, "window_close", true));
         CHECK(field_bool(perms, "require_confirmation_close", true));
+        CHECK(field_str(perms, "policy", "standard"));
+        CHECK(field_str(perms, "allow_windows", ""));
+        CHECK(field_str(perms, "deny_windows", ""));
+        CHECK(field_str(perms, "audit_log", ""));
+        CHECK(field_bool(perms, "launch", true));
         json_object *session = field(obj, "session");
         CHECK(field_str(session, "mode", "oneshot"));
         json_object *config = field(obj, "config");
@@ -246,6 +298,11 @@ static void test_status(void)
         CHECK(field_int(config, "max_text_length", 4096));
         CHECK(field_int(config, "typing_delay_ms", 2));
         CHECK(field_int(config, "mouse_drag_duration_ms", 250));
+        CHECK(field_str(config, "permission_policy", "standard"));
+        CHECK(field_str(config, "permission_allow_windows", ""));
+        CHECK(field_str(config, "permission_deny_windows", ""));
+        CHECK(field_str(config, "audit_log", ""));
+        CHECK(field_bool(config, "allow_launch", true));
         json_object *displays = field(obj, "displays");
         CHECK(displays != NULL && json_object_is_type(displays, json_type_array));
         if (displays != NULL) {
@@ -279,7 +336,9 @@ static void test_unsupported_backends_and_display_errors(void)
     json_object *obj = test_parse_json(&r, "wayland screen info");
     if (obj != NULL) {
         CHECK(!test_json_success(obj));
-        CHECK_STR(test_error_code(obj), "BACKEND_UNAVAILABLE");
+        const char *code = test_error_code(obj);
+        CHECK(code != NULL && (strcmp(code, "BACKEND_UNAVAILABLE") == 0 ||
+                               strcmp(code, "DISPLAY_UNAVAILABLE") == 0));
         CHECK(field_str(obj, "action", "screen_info"));
         json_object_put(obj);
     }
@@ -295,6 +354,8 @@ static void test_unsupported_backends_and_display_errors(void)
         CHECK(field_str(backend, "active", "none"));
         CHECK(field_bool(backend, "available", false));
         CHECK(field_nonempty_str(backend, "reason"));
+        json_object *reason = field(backend, "reason");
+        CHECK(reason != NULL && strstr(json_object_get_string(reason), "Wayland") != NULL);
         json_object_put(obj);
     }
     test_result_free(&r);
@@ -516,6 +577,55 @@ static void test_config_and_permissions(void)
     }
     test_result_free(&r);
 
+    /* New permission policy, window lists, audit log and launch settings. */
+    char policy_cfg[640];
+    char audit_path[640];
+    (void)snprintf(policy_cfg, sizeof(policy_cfg), "%s/policy.ini", base);
+    (void)snprintf(audit_path, sizeof(audit_path), "%s/audit.jsonl", base);
+    char policy_content[1400];
+    (void)snprintf(policy_content, sizeof(policy_content),
+                   "permission_policy = strict\n"
+                   "permission_allow_windows = Trusted, Safe\n"
+                   "permission_deny_windows = Bank\n"
+                   "permission_timeout_seconds = 1\n"
+                   "audit_log = %s\n"
+                   "allow_launch = false\n"
+                   "log_level = error\n",
+                   audit_path);
+    write_file(policy_cfg, policy_content);
+    r = test_fossdive(NULL, "--config", policy_cfg, "--status", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 0);
+    obj = test_parse_json(&r, "policy config status");
+    if (obj != NULL) {
+        CHECK(test_json_success(obj));
+        json_object *config = field(obj, "config");
+        CHECK(field_str(config, "permission_policy", "strict"));
+        CHECK(field_str(config, "permission_allow_windows", "Trusted, Safe"));
+        CHECK(field_str(config, "permission_deny_windows", "Bank"));
+        CHECK(field_str(config, "audit_log", audit_path));
+        CHECK(field_int(config, "permission_timeout_seconds", 1));
+        CHECK(field_bool(config, "allow_launch", false));
+        json_object *perms = field(obj, "permissions");
+        CHECK(field_str(perms, "policy", "strict"));
+        CHECK(field_bool(perms, "launch", false));
+        json_object *caps = field(obj, "capabilities");
+        CHECK(field_bool(caps, "launch", false));
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+
+    write_file(policy_cfg, "permission_policy = banana\n");
+    r = test_fossdive(NULL, "--config", policy_cfg, "--status", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 2);
+    obj = test_parse_json(&r, "invalid permission policy");
+    if (obj != NULL) {
+        CHECK_STR(test_error_code(obj), "CONFIG_ERROR");
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+    (void)unlink(policy_cfg);
+    (void)unlink(audit_path);
+
     char missing_cfg[640];
     (void)snprintf(missing_cfg, sizeof(missing_cfg), "%s/does-not-exist.ini", base);
     r = test_fossdive(NULL, "--config", missing_cfg, "--status", "--json", (char *)NULL);
@@ -546,6 +656,8 @@ static void test_config_and_permissions(void)
     (void)unlink(close_cfg);
     (void)unlink(bad_cfg);
     (void)unlink(config_path);
+    (void)unlink(policy_cfg);
+    (void)unlink(audit_path);
     (void)rmdir(dir);
     (void)rmdir(base);
 }

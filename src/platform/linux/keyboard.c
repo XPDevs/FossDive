@@ -158,10 +158,59 @@ static KeyCode altgr_keycode(Display *dpy)
     return kc;
 }
 
+typedef struct sd_x11_key_state {
+    unsigned int mods; /* Current XKB lookup modifiers, including lock state. */
+    unsigned int altgr_mask;
+    int group; /* Active XKB keyboard group. */
+    bool valid;
+} sd_x11_key_state_t;
+
+static unsigned int altgr_mod_mask(Display *dpy)
+{
+    unsigned int mask = XkbKeysymToModifiers(dpy, XK_ISO_Level3_Shift);
+    if (mask == 0) {
+        mask = XkbKeysymToModifiers(dpy, XK_Mode_switch);
+    }
+    return mask;
+}
+
+static void query_key_state(Display *dpy, sd_x11_key_state_t *state)
+{
+    memset(state, 0, sizeof(*state));
+    XkbStateRec rec;
+    if (XkbGetState(dpy, XkbUseCoreKbd, &rec) == Success) {
+        state->valid = true;
+        /* rec.mods includes base, latched and locked modifiers (Caps Lock, Shift, AltGr). */
+        state->mods = rec.mods | rec.locked_mods;
+        state->group = rec.group;
+    }
+    state->altgr_mask = altgr_mod_mask(dpy);
+}
+
+static KeySym lookup_keysym(Display *dpy, const sd_x11_key_state_t *state, KeyCode kc,
+                            unsigned char mods)
+{
+    unsigned int mask = state->valid ? state->mods : 0;
+    if ((mods & SD_MOD_SHIFT) != 0) {
+        mask |= ShiftMask;
+    }
+    if ((mods & SD_MOD_ALTGR) != 0) {
+        mask |= state->altgr_mask;
+    }
+    unsigned int core_state = XkbBuildCoreState(mask, state->valid ? state->group : 0);
+    KeySym sym = NoSymbol;
+    unsigned int consumed = 0;
+    if (XkbLookupKeySym(dpy, kc, core_state, &consumed, &sym) && sym != NoSymbol) {
+        return sym;
+    }
+    int level = ((mods & SD_MOD_SHIFT) != 0 ? 1 : 0) | ((mods & SD_MOD_ALTGR) != 0 ? 2 : 0);
+    return XkbKeycodeToKeysym(dpy, kc, state->valid ? state->group : 0, level);
+}
+
 /*
- * Find a keycode and the modifier levels needed to produce target. Levels are
- * tried in order 0 (none), 1 (Shift), 2 (AltGr), 3 (Shift+AltGr), so the
- * simplest combination wins.
+ * Find a keycode and the modifiers to press so the current keyboard layout,
+ * active group and lock state (for example Caps Lock) produce target.
+ * Candidates are tried in order none, Shift, AltGr, Shift+AltGr.
  */
 static bool find_keysym_key(sd_x11_t *x, KeySym target, KeyCode *kc_out, unsigned char *mods_out)
 {
@@ -178,25 +227,23 @@ static bool find_keysym_key(sd_x11_t *x, KeySym target, KeyCode *kc_out, unsigne
     if (min_kc < 8) {
         min_kc = 8;
     }
-    KeyCode altgr = altgr_keycode(dpy);
-    for (int level = 0; level < 4; level++) {
-        if ((level & 2) != 0 && altgr == 0) {
+    sd_x11_key_state_t state;
+    query_key_state(dpy, &state);
+    bool has_altgr = altgr_keycode(dpy) != 0 && state.altgr_mask != 0;
+    static const unsigned char candidates[] = {
+        0, SD_MOD_SHIFT, SD_MOD_ALTGR, (unsigned char)(SD_MOD_SHIFT | SD_MOD_ALTGR)
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        unsigned char mods = candidates[i];
+        if ((mods & SD_MOD_ALTGR) != 0 && !has_altgr) {
             continue;
         }
         for (int kc = min_kc; kc <= max_kc; kc++) {
-            KeySym sym = XkbKeycodeToKeysym(dpy, (KeyCode)kc, 0, level);
-            if (sym == target) {
+            if (lookup_keysym(dpy, &state, (KeyCode)kc, mods) == target) {
                 if (kc_out != NULL) {
                     *kc_out = (KeyCode)kc;
                 }
                 if (mods_out != NULL) {
-                    unsigned char mods = 0;
-                    if ((level & 1) != 0) {
-                        mods |= SD_MOD_SHIFT;
-                    }
-                    if ((level & 2) != 0) {
-                        mods |= SD_MOD_ALTGR;
-                    }
                     *mods_out = mods;
                 }
                 return true;
@@ -337,14 +384,45 @@ static int find_spare_keycode(sd_x11_t *x, KeyCode *spare_out)
     return 1;
 }
 
+/* Restore the saved keymap row for a temporary Unicode remap. */
+static int restore_remap(sd_x11_t *x, sd_error_t *err)
+{
+    if (!x->remap_active) {
+        return SD_OK;
+    }
+    sd_xtrap_t trap;
+    sd_x11_trap_begin(&trap);
+    XChangeKeyboardMapping(x->dpy, x->remap_keycode, x->remap_per, x->remap_syms, 1);
+    XSync(x->dpy, False);
+    int occurred = sd_x11_trap_end(x->dpy, &trap);
+    if (occurred) {
+        sd_x11_error_from_trap(err, &trap, SD_ECODE_INPUT_FAILED,
+                               "XChangeKeyboardMapping (restore)");
+        return SD_ERR;
+    }
+    free(x->remap_syms);
+    x->remap_syms = NULL;
+    x->remap_per = 0;
+    x->remap_keycode = 0;
+    x->remap_active = false;
+    return SD_OK;
+}
+
 /*
  * Type one code point that is not present in the layout by temporarily mapping
  * an unused keycode to its Unicode keysym, tapping it, and restoring the map.
+ * The saved mapping stays in the context until the restore succeeds, so
+ * release_all_keys() can retry it if an error or signal interrupts the action.
  */
 static int type_via_remap(sd_context_t *ctx, uint32_t cp, sd_error_t *err)
 {
     sd_x11_t *x = sd_x11_platform(ctx);
     Display *dpy = x->dpy;
+    if (x->remap_active) {
+        if (restore_remap(x, err) != SD_OK) {
+            return SD_ERR;
+        }
+    }
     int min_kc = 8;
     int max_kc = 255;
     XDisplayKeycodes(dpy, &min_kc, &max_kc);
@@ -391,6 +469,14 @@ static int type_via_remap(sd_context_t *ctx, uint32_t cp, sd_error_t *err)
         return SD_ERR;
     }
 
+    KeySym *saved = sd_calloc((size_t)per, sizeof(KeySym));
+    memcpy(saved, map + spare_index * (size_t)per, (size_t)per * sizeof(KeySym));
+    XFree(map);
+    x->remap_syms = saved;
+    x->remap_per = per;
+    x->remap_keycode = spare;
+    x->remap_active = true;
+
     KeySym sym = keysym_for_codepoint(cp);
     KeySym *new_syms = sd_calloc((size_t)per, sizeof(KeySym));
     new_syms[0] = sym;
@@ -405,9 +491,12 @@ static int type_via_remap(sd_context_t *ctx, uint32_t cp, sd_error_t *err)
     int map_occurred = sd_x11_trap_end(dpy, &trap);
     free(new_syms);
     if (map_occurred) {
-        XFree(map);
         sd_x11_error_from_trap(err, &trap, SD_ECODE_INPUT_FAILED,
                                "XChangeKeyboardMapping (temporary remap)");
+        /* The server rejected the new map, so the old mapping is still in place. */
+        free(x->remap_syms);
+        x->remap_syms = NULL;
+        x->remap_active = false;
         return SD_ERR;
     }
 
@@ -429,16 +518,11 @@ static int type_via_remap(sd_context_t *ctx, uint32_t cp, sd_error_t *err)
         sd_sleep_ms(40);
     }
 
-    sd_xtrap_t restore_trap;
-    sd_x11_trap_begin(&restore_trap);
-    XChangeKeyboardMapping(dpy, spare, per, map + spare_index * (size_t)per, 1);
-    XSync(dpy, False);
-    int restore_occurred = sd_x11_trap_end(dpy, &restore_trap);
-    XFree(map);
-
-    if (restore_occurred) {
-        sd_x11_error_from_trap(err, &restore_trap, SD_ECODE_INPUT_FAILED,
-                               "XChangeKeyboardMapping (restore)");
+    sd_error_t restore_err;
+    sd_error_clear(&restore_err);
+    int restore_rc = restore_remap(x, &restore_err);
+    if (restore_rc != SD_OK) {
+        sd_error_copy(err, &restore_err);
         return SD_ERR;
     }
     if (!ok_down || !ok_up || tap_occurred) {
@@ -545,6 +629,13 @@ int sd_x11_type_text(sd_context_t *ctx, const char *text, sd_error_t *err)
     if (result == SD_OK) {
         /* All characters are validated; nothing is typed if validation failed. */
         for (size_t i = 0; i < cp_count; i++) {
+            if (sd_action_timed_out(ctx)) {
+                sd_error_set(err, SD_ECODE_ACTION_TIMEOUT,
+                             "Typing exceeded the action_timeout_ms limit of %d ms.",
+                             ctx->config.action_timeout_ms);
+                result = SD_ERR;
+                break;
+            }
             const sd_type_op_t *op = &ops[i];
             if (op->kind == SD_TYPE_SKIP) {
                 continue;
@@ -558,8 +649,21 @@ int sd_x11_type_text(sd_context_t *ctx, const char *text, sd_error_t *err)
                 break;
             }
             if (ctx->config.typing_delay_ms > 0) {
-                sd_sleep_ms(ctx->config.typing_delay_ms);
+                int delay = ctx->config.typing_delay_ms;
+                uint64_t remaining = sd_action_remaining_ms(ctx);
+                if (remaining != UINT64_MAX && remaining < (uint64_t)delay) {
+                    delay = (int)remaining;
+                }
+                if (delay > 0) {
+                    sd_sleep_ms(delay);
+                }
             }
+        }
+        if (result == SD_OK && sd_action_timed_out(ctx)) {
+            sd_error_set(err, SD_ECODE_ACTION_TIMEOUT,
+                         "Typing exceeded the action_timeout_ms limit of %d ms.",
+                         ctx->config.action_timeout_ms);
+            result = SD_ERR;
         }
     }
 
@@ -811,34 +915,58 @@ int sd_x11_hotkey(sd_context_t *ctx, const char *combo, sd_error_t *err)
     return SD_OK;
 }
 
+void sd_x11_keyboard_cleanup(sd_context_t *ctx)
+{
+    sd_x11_t *x = sd_x11_platform(ctx);
+    if (x == NULL || x->dpy == NULL) {
+        return;
+    }
+    if (x->remap_active) {
+        sd_error_t local;
+        sd_error_clear(&local);
+        if (restore_remap(x, &local) != SD_OK) {
+            SD_LOGW("Cannot restore the temporary keyboard mapping: %s", local.message);
+        }
+    }
+}
+
 void sd_x11_keyboard_release_all(sd_context_t *ctx)
 {
     sd_x11_t *x = sd_x11_platform(ctx);
-    if (x == NULL || x->dpy == NULL || !x->has_xtest) {
+    if (x == NULL || x->dpy == NULL) {
         return;
     }
 
-    bool any = false;
-    for (int kc = 8; kc <= 255; kc++) {
-        if (held_get(x, (KeyCode)kc)) {
-            any = true;
-            break;
+    if (x->has_xtest) {
+        bool any = false;
+        for (int kc = 8; kc <= 255; kc++) {
+            if (held_get(x, (KeyCode)kc)) {
+                any = true;
+                break;
+            }
         }
-    }
-    if (!any) {
-        return;
+        if (any) {
+            sd_xtrap_t trap;
+            sd_x11_trap_begin(&trap);
+            for (int kc = 8; kc <= 255; kc++) {
+                if (held_get(x, (KeyCode)kc)) {
+                    (void)fake_key(x, (KeyCode)kc, false);
+                    held_set(x, (KeyCode)kc, false);
+                }
+            }
+            int occurred = sd_x11_trap_end(x->dpy, &trap);
+            if (occurred) {
+                SD_LOGW("X11 error while releasing held keys: %s",
+                        sd_x11_error_name(trap.error_code));
+            }
+        }
     }
 
-    sd_xtrap_t trap;
-    sd_x11_trap_begin(&trap);
-    for (int kc = 8; kc <= 255; kc++) {
-        if (held_get(x, (KeyCode)kc)) {
-            (void)fake_key(x, (KeyCode)kc, false);
-            held_set(x, (KeyCode)kc, false);
+    if (x->remap_active) {
+        sd_error_t local;
+        sd_error_clear(&local);
+        if (restore_remap(x, &local) != SD_OK) {
+            SD_LOGW("Cannot restore the temporary keyboard mapping: %s", local.message);
         }
-    }
-    int occurred = sd_x11_trap_end(x->dpy, &trap);
-    if (occurred) {
-        SD_LOGW("X11 error while releasing held keys: %s", sd_x11_error_name(trap.error_code));
     }
 }

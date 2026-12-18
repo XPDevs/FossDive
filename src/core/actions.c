@@ -1,10 +1,67 @@
 #include "actions.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+
+void sd_action_begin_timeout(sd_context_t *ctx)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->permission_wait_ms = 0;
+    ctx->action_deadline_ms = 0;
+    if (ctx->config.action_timeout_ms > 0) {
+        ctx->action_deadline_ms = sd_now_ms() + (uint64_t)ctx->config.action_timeout_ms;
+    }
+}
+
+void sd_action_extend_deadline(sd_context_t *ctx, uint64_t added_ms)
+{
+    if (ctx != NULL && ctx->action_deadline_ms != 0) {
+        ctx->action_deadline_ms += added_ms;
+    }
+}
+
+uint64_t sd_action_remaining_ms(const sd_context_t *ctx)
+{
+    if (ctx == NULL || ctx->action_deadline_ms == 0) {
+        return UINT64_MAX;
+    }
+    uint64_t now = sd_now_ms();
+    if (now >= ctx->action_deadline_ms) {
+        return 0;
+    }
+    return ctx->action_deadline_ms - now;
+}
+
+bool sd_action_timed_out(const sd_context_t *ctx)
+{
+    return ctx != NULL && ctx->action_deadline_ms != 0 && sd_now_ms() >= ctx->action_deadline_ms;
+}
+
+static bool contains_ci(const char *haystack, const char *needle)
+{
+    if (haystack == NULL || needle == NULL || needle[0] == '\0') {
+        return false;
+    }
+    size_t needle_len = strlen(needle);
+    for (const char *pos = haystack; *pos != '\0'; pos++) {
+        size_t i = 0;
+        while (i < needle_len && pos[i] != '\0' &&
+               tolower((unsigned char)pos[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == needle_len) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Parameter helpers                                                         */
@@ -255,6 +312,56 @@ static void add_screen_fields(sd_context_t *ctx, sd_response_t *resp)
     sd_response_add_json(resp, "virtual_desktop", sd_virtual_desktop_json(&ctx->displays));
 }
 
+/* Human readable pointer location for permission dialogs and audit records. */
+static void pointer_detail(sd_context_t *ctx, const char *base, char *out, size_t out_size)
+{
+    int x = 0;
+    int y = 0;
+    int screen = 0;
+    int display_id = -1;
+    sd_error_t ignored;
+    sd_error_clear(&ignored);
+    if (sd_mouse_position(ctx, &x, &y, &screen, &display_id, &ignored) == SD_OK) {
+        (void)snprintf(out, out_size, "%s at (%d, %d) on screen %d", base, x, y, screen);
+    } else {
+        (void)snprintf(out, out_size, "%s", base);
+    }
+}
+
+static void window_detail(sd_context_t *ctx, unsigned long id, const char *verb,
+                          const char *extra, char *out, size_t out_size)
+{
+    sd_window_info_t info;
+    sd_error_t ignored;
+    sd_error_clear(&ignored);
+    const char *title = "";
+    const char *class_name = "";
+    bool have_info = false;
+    if (sd_window_get(ctx, id, &info, &ignored) == SD_OK) {
+        have_info = true;
+        if (info.title != NULL) {
+            title = info.title;
+        }
+        if (info.class_name != NULL) {
+            class_name = info.class_name;
+        }
+    }
+    if (have_info) {
+        if (extra != NULL && extra[0] != '\0') {
+            (void)snprintf(out, out_size, "%s window \"%.120s\" [%.60s] (id 0x%lx): %s", verb,
+                           title, class_name, id, extra);
+        } else {
+            (void)snprintf(out, out_size, "%s window \"%.120s\" [%.60s] (id 0x%lx)", verb, title,
+                           class_name, id);
+        }
+        sd_window_info_free(&info);
+    } else if (extra != NULL && extra[0] != '\0') {
+        (void)snprintf(out, out_size, "%s window (id 0x%lx): %s", verb, id, extra);
+    } else {
+        (void)snprintf(out, out_size, "%s window (id 0x%lx)", verb, id);
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Screen actions                                                            */
 /* ------------------------------------------------------------------------- */
@@ -312,7 +419,7 @@ static int action_screenshot(sd_context_t *ctx, const char *action, json_object 
 {
     static const char *const allowed[] = {
         "output", "image_format", "quality", "compression", "display",
-        "window", "region", "max_width", "max_height", "skip_if_unchanged"
+        "window", "region", "max_width", "max_height", "skip_if_unchanged", "approval"
     };
     if (validate_keys(params, action, allowed, ARRAY_LEN(allowed), err) != SD_OK) {
         return SD_ERR;
@@ -410,6 +517,32 @@ static int action_screenshot(sd_context_t *ctx, const char *action, json_object 
     if (targets > 1) {
         sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
                      "Specify only one of 'display', 'window' or 'region' for a screenshot.");
+        return SD_ERR;
+    }
+
+    char base_detail[256];
+    if (request.target == SD_CAPTURE_DISPLAY) {
+        (void)snprintf(base_detail, sizeof(base_detail), "Capture display %d screenshot",
+                       request.display_id);
+    } else if (request.target == SD_CAPTURE_WINDOW) {
+        (void)snprintf(base_detail, sizeof(base_detail), "Capture window 0x%lx screenshot",
+                       request.window_id);
+    } else if (request.target == SD_CAPTURE_REGION) {
+        (void)snprintf(base_detail, sizeof(base_detail),
+                       "Capture region (%d, %d) %dx%d screenshot", request.region_x,
+                       request.region_y, request.region_w, request.region_h);
+    } else {
+        (void)sd_strlcpy(base_detail, "Capture full desktop screenshot", sizeof(base_detail));
+    }
+    char detail[512];
+    if (output[0] != '\0') {
+        (void)snprintf(detail, sizeof(detail), "%s and save to %.200s", base_detail, output);
+    } else {
+        (void)sd_strlcpy(detail, base_detail, sizeof(detail));
+    }
+    const char *approval = NULL;
+    if (get_approval_field(params, &approval, err) != SD_OK ||
+        sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
         return SD_ERR;
     }
 
@@ -560,9 +693,14 @@ static int action_mouse_click_family(sd_context_t *ctx, const char *action, json
         clicks = strcmp(action, "mouse_double_click") == 0 ? 2 : 1;
     }
 
+    char base[128];
+    char detail[256];
+    (void)snprintf(base, sizeof(base), "%s with %s mouse button",
+                   clicks == 2 ? "Double-click" : "Click", sd_mouse_button_name(button));
+    pointer_detail(ctx, base, detail, sizeof(detail));
     const char *approval = NULL;
     if (get_approval_field(params, &approval, err) != SD_OK ||
-        sd_permission_precheck(ctx, action, approval, err) != SD_OK) {
+        sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
         return SD_ERR;
     }
     int rc = clicks == 2 ? sd_mouse_double_click(ctx, button, err)
@@ -588,9 +726,14 @@ static int action_mouse_press_release(sd_context_t *ctx, const char *action, jso
     }
     bool down = strcmp(action, "mouse_press") == 0;
     if (down) {
+        char base[128];
+        char detail[256];
+        (void)snprintf(base, sizeof(base), "Press and hold %s mouse button",
+                       sd_mouse_button_name(button));
+        pointer_detail(ctx, base, detail, sizeof(detail));
         const char *approval = NULL;
         if (get_approval_field(params, &approval, err) != SD_OK ||
-            sd_permission_precheck(ctx, action, approval, err) != SD_OK) {
+            sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
             return SD_ERR;
         }
     }
@@ -625,9 +768,14 @@ static int action_mouse_scroll(sd_context_t *ctx, const char *action, json_objec
     if (get_int_field(params, "amount", false, 1, 1, SD_MOUSE_SCROLL_MAX, &amount, err) != SD_OK) {
         return SD_ERR;
     }
+    char base[128];
+    char detail[256];
+    (void)snprintf(base, sizeof(base), "Scroll %s %lld step%s",
+                   sd_mouse_direction_name(direction), amount, amount == 1 ? "" : "s");
+    pointer_detail(ctx, base, detail, sizeof(detail));
     const char *approval = NULL;
     if (get_approval_field(params, &approval, err) != SD_OK ||
-        sd_permission_precheck(ctx, action, approval, err) != SD_OK) {
+        sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
         return SD_ERR;
     }
     if (sd_mouse_scroll(ctx, direction, (int)amount, err) != SD_OK) {
@@ -665,9 +813,13 @@ static int action_mouse_drag(sd_context_t *ctx, const char *action, json_object 
                       &duration, err) != SD_OK) {
         return SD_ERR;
     }
+    char detail[300];
+    (void)snprintf(detail, sizeof(detail),
+                   "Drag with %s mouse button from (%lld, %lld) to (%lld, %lld) over %lld ms",
+                   sd_mouse_button_name(button), x1, y1, x2, y2, duration);
     const char *approval = NULL;
     if (get_approval_field(params, &approval, err) != SD_OK ||
-        sd_permission_precheck(ctx, action, approval, err) != SD_OK) {
+        sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
         return SD_ERR;
     }
     if (sd_mouse_drag(ctx, (int)x1, (int)y1, (int)x2, (int)y2, button, (int)duration, err) !=
@@ -702,9 +854,12 @@ static int action_keyboard_type(sd_context_t *ctx, const char *action, json_obje
     if (get_string_field(params, "text", true, NULL, &text, err) != SD_OK) {
         return SD_ERR;
     }
+    char detail[160];
+    (void)snprintf(detail, sizeof(detail), "Type %zu characters (%zu bytes) into the focused window",
+                   sd_utf8_count(text), strlen(text));
     const char *approval = NULL;
     if (get_approval_field(params, &approval, err) != SD_OK ||
-        sd_permission_precheck(ctx, action, approval, err) != SD_OK) {
+        sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
         return SD_ERR;
     }
     if (sd_keyboard_type(ctx, text, err) != SD_OK) {
@@ -727,9 +882,12 @@ static int action_keyboard_key(sd_context_t *ctx, const char *action, json_objec
         return SD_ERR;
     }
     if (strcmp(action, "keyboard_release") != 0) {
+        char detail[256];
+        (void)snprintf(detail, sizeof(detail), "%s key \"%.180s\" in the focused window",
+                       strcmp(action, "keyboard_hold") == 0 ? "Press and hold" : "Press", key);
         const char *approval = NULL;
         if (get_approval_field(params, &approval, err) != SD_OK ||
-            sd_permission_precheck(ctx, action, approval, err) != SD_OK) {
+            sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
             return SD_ERR;
         }
     }
@@ -770,9 +928,11 @@ static int action_keyboard_hotkey(sd_context_t *ctx, const char *action, json_ob
     if (get_string_field(params, "combo", true, NULL, &combo, err) != SD_OK) {
         return SD_ERR;
     }
+    char detail[256];
+    (void)snprintf(detail, sizeof(detail), "Press hotkey \"%.180s\" in the focused window", combo);
     const char *approval = NULL;
     if (get_approval_field(params, &approval, err) != SD_OK ||
-        sd_permission_precheck(ctx, action, approval, err) != SD_OK) {
+        sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
         return SD_ERR;
     }
     if (sd_keyboard_hotkey(ctx, combo, err) != SD_OK) {
@@ -831,12 +991,12 @@ static int action_active_window(sd_context_t *ctx, const char *action, json_obje
 static int action_window_info(sd_context_t *ctx, const char *action, json_object *params,
                               sd_response_t *resp, sd_error_t *err)
 {
-    static const char *const allowed[] = {"id"};
+    static const char *const allowed[] = {"window_id"};
     if (validate_keys(params, action, allowed, ARRAY_LEN(allowed), err) != SD_OK) {
         return SD_ERR;
     }
     unsigned long id = 0;
-    if (get_window_id_field(params, "id", true, &id, err) != SD_LOOKUP_OK) {
+    if (get_window_id_field(params, "window_id", true, &id, err) != SD_LOOKUP_OK) {
         return SD_ERR;
     }
     sd_window_info_t info;
@@ -863,10 +1023,10 @@ static int fetch_window_after_op(sd_context_t *ctx, unsigned long id, sd_respons
 static int action_window_control(sd_context_t *ctx, const char *action, json_object *params,
                                  sd_response_t *resp, sd_error_t *err)
 {
-    static const char *const allowed_id[] = {"id"};
-    static const char *const allowed_xy[] = {"id", "x", "y"};
-    static const char *const allowed_size[] = {"id", "width", "height"};
-    static const char *const allowed_close[] = {"id", "confirm"};
+    static const char *const allowed_id[] = {"window_id", "approval"};
+    static const char *const allowed_xy[] = {"window_id", "x", "y", "approval"};
+    static const char *const allowed_size[] = {"window_id", "width", "height", "approval"};
+    static const char *const allowed_close[] = {"window_id", "confirm", "approval"};
 
     if (require_window_control(ctx, err) != SD_OK) {
         return SD_ERR;
@@ -877,13 +1037,22 @@ static int action_window_control(sd_context_t *ctx, const char *action, json_obj
         if (validate_keys(params, action, allowed_size, ARRAY_LEN(allowed_size), err) != SD_OK) {
             return SD_ERR;
         }
-        if (get_window_id_field(params, "id", true, &id, err) != SD_LOOKUP_OK) {
+        if (get_window_id_field(params, "window_id", true, &id, err) != SD_LOOKUP_OK) {
             return SD_ERR;
         }
         long long width = 0;
         long long height = 0;
         if (get_int_field(params, "width", true, 0, 1, SD_WINDOW_DIM_MAX, &width, err) != SD_OK ||
             get_int_field(params, "height", true, 0, 1, SD_WINDOW_DIM_MAX, &height, err) != SD_OK) {
+            return SD_ERR;
+        }
+        const char *approval = NULL;
+        char detail[384];
+        char extra[96];
+        (void)snprintf(extra, sizeof(extra), "resize to %lldx%lld", width, height);
+        window_detail(ctx, id, "Resize", extra, detail, sizeof(detail));
+        if (get_approval_field(params, &approval, err) != SD_OK ||
+            sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
             return SD_ERR;
         }
         if (sd_window_resize(ctx, id, (int)width, (int)height, err) != SD_OK) {
@@ -896,7 +1065,7 @@ static int action_window_control(sd_context_t *ctx, const char *action, json_obj
         if (validate_keys(params, action, allowed_xy, ARRAY_LEN(allowed_xy), err) != SD_OK) {
             return SD_ERR;
         }
-        if (get_window_id_field(params, "id", true, &id, err) != SD_LOOKUP_OK) {
+        if (get_window_id_field(params, "window_id", true, &id, err) != SD_LOOKUP_OK) {
             return SD_ERR;
         }
         long long x = 0;
@@ -912,6 +1081,15 @@ static int action_window_control(sd_context_t *ctx, const char *action, json_obj
             sd_error_set(err, SD_ECODE_INVALID_COORDINATES,
                          "Window position (%d, %d) is outside the active displays.", (int)x,
                          (int)y);
+            return SD_ERR;
+        }
+        const char *approval = NULL;
+        char detail[384];
+        char extra[96];
+        (void)snprintf(extra, sizeof(extra), "move to (%lld, %lld)", x, y);
+        window_detail(ctx, id, "Move", extra, detail, sizeof(detail));
+        if (get_approval_field(params, &approval, err) != SD_OK ||
+            sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
             return SD_ERR;
         }
         if (sd_window_move(ctx, id, (int)x, (int)y, err) != SD_OK) {
@@ -939,7 +1117,14 @@ static int action_window_control(sd_context_t *ctx, const char *action, json_obj
                          "(CLI: --confirm).");
             return SD_ERR;
         }
-        if (get_window_id_field(params, "id", true, &id, err) != SD_LOOKUP_OK) {
+        if (get_window_id_field(params, "window_id", true, &id, err) != SD_LOOKUP_OK) {
+            return SD_ERR;
+        }
+        const char *approval = NULL;
+        char detail[384];
+        window_detail(ctx, id, "Close", NULL, detail, sizeof(detail));
+        if (get_approval_field(params, &approval, err) != SD_OK ||
+            sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
             return SD_ERR;
         }
         bool closed = false;
@@ -952,27 +1137,81 @@ static int action_window_control(sd_context_t *ctx, const char *action, json_obj
         return SD_OK;
     }
 
+    if (strcmp(action, "window_fullscreen") == 0) {
+        static const char *const allowed_fullscreen[] = {"window_id", "fullscreen", "approval"};
+        if (validate_keys(params, action, allowed_fullscreen, ARRAY_LEN(allowed_fullscreen), err) !=
+            SD_OK) {
+            return SD_ERR;
+        }
+        if (get_window_id_field(params, "window_id", true, &id, err) != SD_LOOKUP_OK) {
+            return SD_ERR;
+        }
+        bool fullscreen = true;
+        if (get_bool_field(params, "fullscreen", true, &fullscreen, err) != SD_OK) {
+            return SD_ERR;
+        }
+        const char *approval = NULL;
+        char detail[384];
+        window_detail(ctx, id, fullscreen ? "Enter fullscreen for" : "Leave fullscreen for", NULL,
+                      detail, sizeof(detail));
+        if (get_approval_field(params, &approval, err) != SD_OK ||
+            sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
+            return SD_ERR;
+        }
+        if (sd_window_fullscreen(ctx, id, fullscreen, err) != SD_OK) {
+            return SD_ERR;
+        }
+        return fetch_window_after_op(ctx, id, resp, err);
+    }
+
     if (validate_keys(params, action, allowed_id, ARRAY_LEN(allowed_id), err) != SD_OK) {
         return SD_ERR;
     }
-    if (get_window_id_field(params, "id", true, &id, err) != SD_LOOKUP_OK) {
+    if (get_window_id_field(params, "window_id", true, &id, err) != SD_LOOKUP_OK) {
         return SD_ERR;
     }
 
+    const char *approval = NULL;
+    char detail[384];
+    if (get_approval_field(params, &approval, err) != SD_OK) {
+        return SD_ERR;
+    }
     if (strcmp(action, "window_focus") == 0) {
+        window_detail(ctx, id, "Focus", NULL, detail, sizeof(detail));
+        if (sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
+            return SD_ERR;
+        }
         if (sd_window_focus(ctx, id, err) != SD_OK) {
             return SD_ERR;
         }
         return fetch_window_after_op(ctx, id, resp, err);
     }
     if (strcmp(action, "window_minimize") == 0) {
+        window_detail(ctx, id, "Minimize", NULL, detail, sizeof(detail));
+        if (sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
+            return SD_ERR;
+        }
         if (sd_window_minimize(ctx, id, err) != SD_OK) {
             return SD_ERR;
         }
         return fetch_window_after_op(ctx, id, resp, err);
     }
     if (strcmp(action, "window_maximize") == 0) {
+        window_detail(ctx, id, "Maximize", NULL, detail, sizeof(detail));
+        if (sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
+            return SD_ERR;
+        }
         if (sd_window_maximize(ctx, id, err) != SD_OK) {
+            return SD_ERR;
+        }
+        return fetch_window_after_op(ctx, id, resp, err);
+    }
+    if (strcmp(action, "window_restore") == 0) {
+        window_detail(ctx, id, "Restore", NULL, detail, sizeof(detail));
+        if (sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
+            return SD_ERR;
+        }
+        if (sd_window_restore(ctx, id, err) != SD_OK) {
             return SD_ERR;
         }
         return fetch_window_after_op(ctx, id, resp, err);
@@ -1089,6 +1328,490 @@ static int action_request_permission(sd_context_t *ctx, const char *action, json
 }
 
 /* ------------------------------------------------------------------------- */
+/* Clipboard, waits, launch and workspaces                                   */
+/* ------------------------------------------------------------------------- */
+
+static int action_clipboard(sd_context_t *ctx, const char *action, json_object *params,
+                            sd_response_t *resp, sd_error_t *err)
+{
+    if ((ctx->capabilities & SD_CAP_CLIPBOARD) == 0) {
+        sd_error_set(err, SD_ECODE_CAPABILITY_UNSUPPORTED,
+                     "Clipboard access is not supported on this backend.");
+        return SD_ERR;
+    }
+    if (strcmp(action, "clipboard_set") == 0) {
+        static const char *const allowed[] = {"text", "approval"};
+        if (validate_keys(params, action, allowed, ARRAY_LEN(allowed), err) != SD_OK) {
+            return SD_ERR;
+        }
+        const char *text = NULL;
+        if (get_string_field(params, "text", true, NULL, &text, err) != SD_OK) {
+            return SD_ERR;
+        }
+        size_t length = strlen(text);
+        if (length > SD_CLIPBOARD_MAX_BYTES) {
+            sd_error_set(err, SD_ECODE_INVALID_TEXT,
+                         "Clipboard text is %zu bytes; the limit is %u bytes.", length,
+                         SD_CLIPBOARD_MAX_BYTES);
+            return SD_ERR;
+        }
+        if (!sd_utf8_validate(text, length)) {
+            sd_error_set(err, SD_ECODE_INVALID_TEXT, "Clipboard text is not valid UTF-8.");
+            return SD_ERR;
+        }
+        char detail[160];
+        (void)snprintf(detail, sizeof(detail), "Set the clipboard to %zu characters (%zu bytes)",
+                       sd_utf8_count(text), length);
+        const char *approval = NULL;
+        if (get_approval_field(params, &approval, err) != SD_OK ||
+            sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
+            return SD_ERR;
+        }
+        if (sd_clipboard_set(ctx, text, err) != SD_OK) {
+            return SD_ERR;
+        }
+        sd_response_add_bool(resp, "set", true);
+        sd_response_add_int(resp, "characters", (long long)sd_utf8_count(text));
+        sd_response_add_int(resp, "bytes", (long long)length);
+        return SD_OK;
+    }
+
+    static const char *const allowed[] = {"approval"};
+    if (validate_keys(params, action, allowed, ARRAY_LEN(allowed), err) != SD_OK) {
+        return SD_ERR;
+    }
+    const char *approval = NULL;
+    if (get_approval_field(params, &approval, err) != SD_OK) {
+        return SD_ERR;
+    }
+    const char *detail = "Read the clipboard text";
+    if (sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
+        return SD_ERR;
+    }
+    char *text = NULL;
+    if (sd_clipboard_get(ctx, &text, err) != SD_OK) {
+        return SD_ERR;
+    }
+    sd_response_add_string(resp, "text", text);
+    sd_response_add_int(resp, "characters", (long long)sd_utf8_count(text));
+    sd_response_add_int(resp, "bytes", (long long)strlen(text));
+    sd_clipboard_free(text);
+    return SD_OK;
+}
+
+static int action_wait_for_window(sd_context_t *ctx, const char *action, json_object *params,
+                                  sd_response_t *resp, sd_error_t *err)
+{
+    static const char *const allowed[] = {"title", "class", "timeout_ms", "interval_ms"};
+    if (validate_keys(params, action, allowed, ARRAY_LEN(allowed), err) != SD_OK) {
+        return SD_ERR;
+    }
+    const char *title = NULL;
+    const char *class_name = NULL;
+    if (get_string_field(params, "title", false, NULL, &title, err) != SD_OK ||
+        get_string_field(params, "class", false, NULL, &class_name, err) != SD_OK) {
+        return SD_ERR;
+    }
+    bool has_title = title != NULL && title[0] != '\0';
+    bool has_class = class_name != NULL && class_name[0] != '\0';
+    if (!has_title && !has_class) {
+        sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
+                     "Specify a non-empty 'title' and/or 'class' to wait for.");
+        return SD_ERR;
+    }
+    long long timeout_ms = 5000;
+    long long interval_ms = 100;
+    if (get_int_field(params, "timeout_ms", false, 5000, 1, 600000, &timeout_ms, err) != SD_OK ||
+        get_int_field(params, "interval_ms", false, 100, 10, 5000, &interval_ms, err) != SD_OK) {
+        return SD_ERR;
+    }
+
+    uint64_t start = sd_now_ms();
+    uint64_t wait_deadline = start + (uint64_t)timeout_ms;
+    uint64_t action_deadline = ctx->action_deadline_ms;
+    for (;;) {
+        sd_window_list_t list;
+        if (sd_window_list(ctx, &list, err) != SD_OK) {
+            return SD_ERR;
+        }
+        bool found = false;
+        for (size_t i = 0; i < list.count; i++) {
+            sd_window_info_t *window = &list.items[i];
+            if (has_title && !contains_ci(window->title, title)) {
+                continue;
+            }
+            if (has_class && !contains_ci(window->class_name, class_name)) {
+                continue;
+            }
+            sd_response_add_json(resp, "window", sd_window_info_json(window));
+            found = true;
+            break;
+        }
+        sd_window_list_free(&list);
+        if (found) {
+            sd_response_add_int(resp, "waited_ms", (long long)(sd_now_ms() - start));
+            return SD_OK;
+        }
+        uint64_t now = sd_now_ms();
+        uint64_t effective = wait_deadline;
+        if (action_deadline != 0 && action_deadline < effective) {
+            effective = action_deadline;
+        }
+        if (now >= effective) {
+            sd_error_set(err, SD_ECODE_ACTION_TIMEOUT,
+                         "Timed out waiting for a matching window after %llu ms.",
+                         (unsigned long long)(now - start));
+            return SD_ERR;
+        }
+        uint64_t remaining = effective - now;
+        int delay = (int)interval_ms;
+        if (remaining < (uint64_t)delay) {
+            delay = (int)remaining;
+        }
+        if (delay > 0) {
+            sd_sleep_ms(delay);
+        }
+    }
+}
+
+static int action_wait_for_screen_change(sd_context_t *ctx, const char *action,
+                                         json_object *params, sd_response_t *resp,
+                                         sd_error_t *err)
+{
+    static const char *const allowed[] = {"region", "timeout_ms", "interval_ms"};
+    if (validate_keys(params, action, allowed, ARRAY_LEN(allowed), err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (ctx->ops == NULL || ctx->ops->capture_region == NULL) {
+        sd_error_set(err, SD_ECODE_CAPABILITY_UNSUPPORTED, "Screen capture is not supported.");
+        return SD_ERR;
+    }
+    long long timeout_ms = 5000;
+    long long interval_ms = 100;
+    if (get_int_field(params, "timeout_ms", false, 5000, 1, 600000, &timeout_ms, err) != SD_OK ||
+        get_int_field(params, "interval_ms", false, 100, 10, 5000, &interval_ms, err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (sd_context_refresh_displays(ctx, err) != SD_OK) {
+        return SD_ERR;
+    }
+    int rx = ctx->displays.x;
+    int ry = ctx->displays.y;
+    int rw = ctx->displays.width;
+    int rh = ctx->displays.height;
+    sd_capture_request_t request;
+    memset(&request, 0, sizeof(request));
+    int region_rc = parse_region_object(params, action, &request, err);
+    if (region_rc == SD_ERR) {
+        return SD_ERR;
+    }
+    if (region_rc == SD_LOOKUP_OK) {
+        if (request.region_w <= 0 || request.region_h <= 0) {
+            sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
+                         "Region width and height must be positive.");
+            return SD_ERR;
+        }
+        rx = request.region_x;
+        ry = request.region_y;
+        rw = request.region_w;
+        rh = request.region_h;
+    }
+
+    sd_image_t baseline;
+    memset(&baseline, 0, sizeof(baseline));
+    if (ctx->ops->capture_region(ctx, rx, ry, rw, rh, &baseline, err) != SD_OK) {
+        sd_image_free(&baseline);
+        return SD_ERR;
+    }
+
+    uint64_t start = sd_now_ms();
+    uint64_t wait_deadline = start + (uint64_t)timeout_ms;
+    uint64_t action_deadline = ctx->action_deadline_ms;
+    for (;;) {
+        uint64_t now = sd_now_ms();
+        uint64_t effective = wait_deadline;
+        if (action_deadline != 0 && action_deadline < effective) {
+            effective = action_deadline;
+        }
+        if (now >= effective) {
+            sd_image_free(&baseline);
+            sd_error_set(err, SD_ECODE_ACTION_TIMEOUT,
+                         "Timed out waiting for the screen to change after %llu ms.",
+                         (unsigned long long)(now - start));
+            return SD_ERR;
+        }
+        uint64_t remaining = effective - now;
+        int delay = (int)interval_ms;
+        if (remaining < (uint64_t)delay) {
+            delay = (int)remaining;
+        }
+        if (delay > 0) {
+            sd_sleep_ms(delay);
+        }
+        sd_image_t current;
+        memset(&current, 0, sizeof(current));
+        if (ctx->ops->capture_region(ctx, rx, ry, rw, rh, &current, err) != SD_OK) {
+            sd_image_free(&current);
+            sd_image_free(&baseline);
+            return SD_ERR;
+        }
+        bool changed = current.width != baseline.width || current.height != baseline.height ||
+                       current.rgb_size != baseline.rgb_size ||
+                       (current.rgb_size > 0 &&
+                        memcmp(current.rgb, baseline.rgb, current.rgb_size) != 0);
+        if (changed) {
+            long long waited = (long long)(sd_now_ms() - start);
+            int width = current.width;
+            int height = current.height;
+            sd_image_free(&current);
+            sd_image_free(&baseline);
+            sd_response_add_bool(resp, "changed", true);
+            sd_response_add_int(resp, "waited_ms", waited);
+            sd_response_add_int(resp, "width", width);
+            sd_response_add_int(resp, "height", height);
+            json_object *region = json_object_new_object();
+            json_object_object_add(region, "x", json_object_new_int(rx));
+            json_object_object_add(region, "y", json_object_new_int(ry));
+            json_object_object_add(region, "width", json_object_new_int(rw));
+            json_object_object_add(region, "height", json_object_new_int(rh));
+            sd_response_add_json(resp, "region", region);
+            return SD_OK;
+        }
+        sd_image_free(&current);
+    }
+}
+
+static int action_launch_app(sd_context_t *ctx, const char *action, json_object *params,
+                             sd_response_t *resp, sd_error_t *err)
+{
+    static const char *const allowed[] = {"command", "args", "approval"};
+    if (validate_keys(params, action, allowed, ARRAY_LEN(allowed), err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (!ctx->config.allow_launch) {
+        sd_error_set(err, SD_ECODE_PERMISSION_DENIED,
+                     "Launching applications is disabled by configuration (allow_launch=false).");
+        return SD_ERR;
+    }
+    const char *command = NULL;
+    if (get_string_field(params, "command", true, NULL, &command, err) != SD_OK) {
+        return SD_ERR;
+    }
+    size_t command_len = strlen(command);
+    if (command_len == 0 || command_len > 1024) {
+        sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
+                     "Field 'command' must be 1 to 1024 characters long.");
+        return SD_ERR;
+    }
+    char *argv[35];
+    size_t argc = 0;
+    argv[argc++] = (char *)command;
+    size_t arg_count = 0;
+    json_object *args_obj = NULL;
+    if (params != NULL && json_object_object_get_ex(params, "args", &args_obj) &&
+        args_obj != NULL) {
+        if (!json_object_is_type(args_obj, json_type_array)) {
+            sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
+                         "Field 'args' must be an array of strings.");
+            return SD_ERR;
+        }
+        size_t count = json_object_array_length(args_obj);
+        if (count > 32) {
+            sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
+                         "Field 'args' can contain at most 32 entries.");
+            return SD_ERR;
+        }
+        for (size_t i = 0; i < count; i++) {
+            json_object *item = json_object_array_get_idx(args_obj, i);
+            if (item == NULL || !json_object_is_type(item, json_type_string)) {
+                sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
+                             "Field 'args' must contain only strings.");
+                return SD_ERR;
+            }
+            const char *arg = json_object_get_string(item);
+            if (arg == NULL) {
+                arg = "";
+            }
+            if (strlen(arg) > 1024) {
+                sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
+                             "Each argument must be at most 1024 bytes.");
+                return SD_ERR;
+            }
+            argv[argc++] = (char *)arg;
+            arg_count++;
+        }
+    }
+    argv[argc] = NULL;
+
+    char detail[384];
+    if (arg_count > 0) {
+        (void)snprintf(detail, sizeof(detail),
+                       "Launch application \"%.200s\" with %zu argument%s", command, arg_count,
+                       arg_count == 1 ? "" : "s");
+    } else {
+        (void)snprintf(detail, sizeof(detail), "Launch application \"%.200s\"", command);
+    }
+    const char *approval = NULL;
+    if (get_approval_field(params, &approval, err) != SD_OK ||
+        sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (sd_launch_process(argv, err) != SD_OK) {
+        return SD_ERR;
+    }
+    sd_response_add_bool(resp, "launched", true);
+    sd_response_add_string(resp, "command", command);
+    sd_response_add_int(resp, "arguments", (long long)arg_count);
+    return SD_OK;
+}
+
+static bool url_has_scheme(const char *url, const char *scheme)
+{
+    return strncasecmp(url, scheme, strlen(scheme)) == 0;
+}
+
+static int action_open_url(sd_context_t *ctx, const char *action, json_object *params,
+                           sd_response_t *resp, sd_error_t *err)
+{
+    static const char *const allowed[] = {"url", "approval"};
+    if (validate_keys(params, action, allowed, ARRAY_LEN(allowed), err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (!ctx->config.allow_launch) {
+        sd_error_set(err, SD_ECODE_PERMISSION_DENIED,
+                     "Opening URLs is disabled by configuration (allow_launch=false).");
+        return SD_ERR;
+    }
+    const char *url = NULL;
+    if (get_string_field(params, "url", true, NULL, &url, err) != SD_OK) {
+        return SD_ERR;
+    }
+    size_t length = strlen(url);
+    if (length == 0 || length > 2048) {
+        sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
+                     "Field 'url' must be 1 to 2048 characters long.");
+        return SD_ERR;
+    }
+    if (!url_has_scheme(url, "http://") && !url_has_scheme(url, "https://") &&
+        !url_has_scheme(url, "mailto:")) {
+        sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
+                     "Field 'url' must start with http://, https:// or mailto:.");
+        return SD_ERR;
+    }
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char)url[i];
+        if (c < 0x20 || c == 0x7F) {
+            sd_error_set(err, SD_ECODE_INVALID_PARAMETER,
+                         "Field 'url' must not contain control characters.");
+            return SD_ERR;
+        }
+    }
+    char detail[384];
+    (void)snprintf(detail, sizeof(detail), "Open URL \"%.300s\"", url);
+    const char *approval = NULL;
+    if (get_approval_field(params, &approval, err) != SD_OK ||
+        sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
+        return SD_ERR;
+    }
+    char *argv[3] = {(char *)"xdg-open", (char *)url, NULL};
+    if (sd_launch_process(argv, err) != SD_OK) {
+        return SD_ERR;
+    }
+    sd_response_add_bool(resp, "opened", true);
+    sd_response_add_string(resp, "url", url);
+    return SD_OK;
+}
+
+static int action_workspaces(sd_context_t *ctx, const char *action, json_object *params,
+                             sd_response_t *resp, sd_error_t *err)
+{
+    static const char *const allowed[] = {NULL};
+    if (validate_keys(params, action, allowed, 0, err) != SD_OK) {
+        return SD_ERR;
+    }
+    sd_workspace_list_t list;
+    if (sd_workspace_list(ctx, &list, err) != SD_OK) {
+        return SD_ERR;
+    }
+    json_object *array = json_object_new_array();
+    for (size_t i = 0; i < list.count; i++) {
+        json_object *item = json_object_new_object();
+        json_object_object_add(item, "index", json_object_new_int(list.items[i].index));
+        json_object_object_add(item, "name", sd_json_string(list.items[i].name));
+        json_object_object_add(item, "current", json_object_new_boolean(list.items[i].current));
+        json_object_array_add(array, item);
+    }
+    sd_response_add_int(resp, "count", (long long)list.count);
+    sd_response_add_int(resp, "current", list.current);
+    sd_response_add_json(resp, "workspaces", array);
+    sd_workspace_list_free(&list);
+    return SD_OK;
+}
+
+static int action_workspace_switch(sd_context_t *ctx, const char *action, json_object *params,
+                                   sd_response_t *resp, sd_error_t *err)
+{
+    static const char *const allowed[] = {"index", "approval"};
+    if (validate_keys(params, action, allowed, ARRAY_LEN(allowed), err) != SD_OK) {
+        return SD_ERR;
+    }
+    long long index = 0;
+    if (get_int_field(params, "index", true, 0, 0, 1000000, &index, err) != SD_OK) {
+        return SD_ERR;
+    }
+    char detail[128];
+    (void)snprintf(detail, sizeof(detail), "Switch to workspace %lld", index);
+    const char *approval = NULL;
+    if (get_approval_field(params, &approval, err) != SD_OK ||
+        sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (sd_workspace_switch(ctx, (int)index, err) != SD_OK) {
+        return SD_ERR;
+    }
+    sd_response_add_bool(resp, "switched", true);
+    sd_response_add_int(resp, "workspace", index);
+    return SD_OK;
+}
+
+static int action_window_move_to_workspace(sd_context_t *ctx, const char *action,
+                                           json_object *params, sd_response_t *resp,
+                                           sd_error_t *err)
+{
+    static const char *const allowed[] = {"window_id", "index", "approval"};
+    if (validate_keys(params, action, allowed, ARRAY_LEN(allowed), err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (require_window_control(ctx, err) != SD_OK) {
+        return SD_ERR;
+    }
+    unsigned long id = 0;
+    if (get_window_id_field(params, "window_id", true, &id, err) != SD_LOOKUP_OK) {
+        return SD_ERR;
+    }
+    long long index = 0;
+    if (get_int_field(params, "index", true, 0, 0, 1000000, &index, err) != SD_OK) {
+        return SD_ERR;
+    }
+    char extra[96];
+    char detail[384];
+    (void)snprintf(extra, sizeof(extra), "move to workspace %lld", index);
+    window_detail(ctx, id, "Move", extra, detail, sizeof(detail));
+    const char *approval = NULL;
+    if (get_approval_field(params, &approval, err) != SD_OK ||
+        sd_permission_precheck(ctx, action, detail, detail, approval, err) != SD_OK) {
+        return SD_ERR;
+    }
+    if (sd_window_move_to_workspace(ctx, id, (int)index, err) != SD_OK) {
+        return SD_ERR;
+    }
+    sd_response_add_bool(resp, "moved", true);
+    sd_response_add_int(resp, "window_id", (long long)id);
+    sd_response_add_int(resp, "workspace", index);
+    return SD_OK;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Dispatcher                                                                */
 /* ------------------------------------------------------------------------- */
 
@@ -1144,8 +1867,33 @@ static int dispatch_action(sd_context_t *ctx, const char *action, json_object *p
     }
     if (strcmp(action, "window_focus") == 0 || strcmp(action, "window_move") == 0 ||
         strcmp(action, "window_resize") == 0 || strcmp(action, "window_minimize") == 0 ||
-        strcmp(action, "window_maximize") == 0 || strcmp(action, "window_close") == 0) {
+        strcmp(action, "window_maximize") == 0 || strcmp(action, "window_restore") == 0 ||
+        strcmp(action, "window_fullscreen") == 0 || strcmp(action, "window_close") == 0) {
         return action_window_control(ctx, action, params, resp, err);
+    }
+    if (strcmp(action, "clipboard_get") == 0 || strcmp(action, "clipboard_set") == 0) {
+        return action_clipboard(ctx, action, params, resp, err);
+    }
+    if (strcmp(action, "wait_for_window") == 0) {
+        return action_wait_for_window(ctx, action, params, resp, err);
+    }
+    if (strcmp(action, "wait_for_screen_change") == 0) {
+        return action_wait_for_screen_change(ctx, action, params, resp, err);
+    }
+    if (strcmp(action, "launch_app") == 0) {
+        return action_launch_app(ctx, action, params, resp, err);
+    }
+    if (strcmp(action, "open_url") == 0) {
+        return action_open_url(ctx, action, params, resp, err);
+    }
+    if (strcmp(action, "workspaces") == 0) {
+        return action_workspaces(ctx, action, params, resp, err);
+    }
+    if (strcmp(action, "workspace_switch") == 0) {
+        return action_workspace_switch(ctx, action, params, resp, err);
+    }
+    if (strcmp(action, "window_move_to_workspace") == 0) {
+        return action_window_move_to_workspace(ctx, action, params, resp, err);
     }
     if (strcmp(action, "virtual_cursor") == 0) {
         return action_virtual_cursor(ctx, action, params, resp, err);
@@ -1190,22 +1938,14 @@ void sd_action_execute(sd_context_t *ctx, json_object *id, const char *action,
     sd_error_clear(&err);
     if (ctx != NULL) {
         ctx->permission_wait_ms = 0;
+        ctx->action_deadline_ms = 0;
+        if (ctx->config.action_timeout_ms > 0) {
+            ctx->action_deadline_ms = start + (uint64_t)ctx->config.action_timeout_ms;
+        }
     }
 
     int rc = dispatch_action(ctx, safe_action, params, resp, &err);
     long elapsed = (long)(sd_now_ms() - start);
-    long waited = ctx != NULL ? (long)ctx->permission_wait_ms : 0;
-    long active_elapsed = elapsed - waited;
-    if (active_elapsed < 0) {
-        active_elapsed = 0;
-    }
-
-    if (rc == SD_OK && ctx != NULL && active_elapsed > ctx->config.action_timeout_ms) {
-        sd_error_set(&err, SD_ECODE_ACTION_TIMEOUT,
-                     "Action took %ld ms, exceeding the action_timeout_ms limit of %d ms.",
-                     active_elapsed, ctx->config.action_timeout_ms);
-        rc = SD_ERR;
-    }
 
     if (rc == SD_OK) {
         response_mark_success(resp);

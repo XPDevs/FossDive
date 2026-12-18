@@ -6,6 +6,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -33,6 +34,10 @@ typedef struct sd_x11_atoms {
     Atom net_moveresize_window;
     Atom net_close_window;
     Atom net_frame_extents;
+    Atom net_current_desktop;
+    Atom net_number_of_desktops;
+    Atom net_desktop_names;
+    Atom net_wm_desktop;
     Atom wm_protocols;
     Atom wm_delete_window;
     Atom wm_state;
@@ -78,6 +83,15 @@ typedef struct sd_x11 {
 
     /* Physical keycodes currently held by this context, 8..255. */
     unsigned char keys_held[32];
+
+    /* Temporary keymap used for Unicode characters missing from the layout. */
+    bool remap_active;
+    KeyCode remap_keycode;
+    KeySym *remap_syms;
+    int remap_per;
+
+    /* Long-lived clipboard selection owner helper process. */
+    pid_t clipboard_pid;
 } sd_x11_t;
 
 /* X error trapping. Only one Xlib trap can be active at a time; traps nest. */
@@ -126,6 +140,7 @@ int sd_x11_key_hold(sd_context_t *ctx, const char *key, bool *changed, sd_error_
 int sd_x11_key_release(sd_context_t *ctx, const char *key, bool *changed, sd_error_t *err);
 int sd_x11_hotkey(sd_context_t *ctx, const char *combo, sd_error_t *err);
 void sd_x11_keyboard_release_all(sd_context_t *ctx);
+void sd_x11_keyboard_cleanup(sd_context_t *ctx);
 
 /* window.c */
 int sd_x11_window_list(sd_context_t *ctx, sd_window_list_t *list, sd_error_t *err);
@@ -139,7 +154,19 @@ int sd_x11_window_resize(sd_context_t *ctx, unsigned long id, int width, int hei
                          sd_error_t *err);
 int sd_x11_window_minimize(sd_context_t *ctx, unsigned long id, sd_error_t *err);
 int sd_x11_window_maximize(sd_context_t *ctx, unsigned long id, sd_error_t *err);
+int sd_x11_window_restore(sd_context_t *ctx, unsigned long id, sd_error_t *err);
+int sd_x11_window_fullscreen(sd_context_t *ctx, unsigned long id, bool fullscreen,
+                             sd_error_t *err);
 int sd_x11_window_close(sd_context_t *ctx, unsigned long id, bool *closed, sd_error_t *err);
+int sd_x11_workspace_list(sd_context_t *ctx, sd_workspace_list_t *list, sd_error_t *err);
+int sd_x11_workspace_switch(sd_context_t *ctx, int index, sd_error_t *err);
+int sd_x11_window_move_to_workspace(sd_context_t *ctx, unsigned long id, int index,
+                                    sd_error_t *err);
+
+/* clipboard.c */
+int sd_x11_clipboard_get(sd_context_t *ctx, char **text, sd_error_t *err);
+int sd_x11_clipboard_set(sd_context_t *ctx, const char *text, sd_error_t *err);
+void sd_x11_clipboard_cleanup(sd_context_t *ctx);
 
 /* overlay.c */
 int sd_x11_overlay_show(sd_context_t *ctx, bool visible, int x, int y, sd_error_t *err);

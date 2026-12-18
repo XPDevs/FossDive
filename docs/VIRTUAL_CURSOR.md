@@ -1,5 +1,8 @@
 # Agent Virtual Cursor
 
+The virtual cursor is available on the X11 backend. The Wayland portal backend
+reports `virtual_cursor` as unsupported and continues without it.
+
 The agent virtual cursor gives the agent its own on-screen pointer. Mouse
 actions move and click this cursor while the user keeps their real mouse and
 keyboard. The user can keep working while the agent acts.
@@ -67,7 +70,7 @@ The cursor is not always on screen:
 
 1. Enabling the virtual cursor does not create or map any overlay window.
 2. The cursor appears on the first agent mouse action: `mouse_move`,
-   `mouse_relative`, `mouse_click`, `mouse_double_click`, `mouse_right_click`,
+   `mouse_move_relative`, `mouse_click`, `mouse_double_click`, `mouse_right_click`,
    `mouse_press`, `mouse_scroll` or `mouse_drag`.
 3. It stays visible while the agent keeps using it.
 4. After `virtual_cursor_idle_ms` milliseconds without agent mouse use
@@ -137,7 +140,8 @@ screen.
 
 ## Requirements and limitations
 
-- X11 only. The Wayland backend is not implemented.
+- X11 only. The native Wayland backend does not support the overlay cursor;
+  FossDive logs a warning and continues without it when it is enabled.
 - Needs the SHAPE extension (for the click-through halo shape) and XTEST (for
   synthetic clicks and keys).
 - The overlay arrow is loaded from a PNG asset with alpha blending. The halo

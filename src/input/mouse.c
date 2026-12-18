@@ -600,6 +600,13 @@ int sd_mouse_drag(sd_context_t *ctx, int x1, int y1, int x2, int y2, int button,
         }
         int step_delay = duration_ms / steps;
         for (int i = 1; i <= steps; i++) {
+            if (sd_action_timed_out(ctx)) {
+                sd_error_set(&first_err, SD_ECODE_ACTION_TIMEOUT,
+                             "Drag exceeded the action_timeout_ms limit of %d ms.",
+                             ctx->config.action_timeout_ms);
+                result = SD_ERR;
+                break;
+            }
             long long px = (long long)x1 + ((long long)(x2 - x1) * i) / steps;
             long long py = (long long)y1 + ((long long)(y2 - y1) * i) / steps;
             sd_error_t move_err;
@@ -621,8 +628,21 @@ int sd_mouse_drag(sd_context_t *ctx, int x1, int y1, int x2, int y2, int button,
                 (void)ctx->ops->overlay_move(ctx, (int)px, (int)py, &overlay_err);
             }
             if (i < steps && step_delay > 0) {
-                sd_sleep_ms(step_delay);
+                int delay = step_delay;
+                uint64_t remaining = sd_action_remaining_ms(ctx);
+                if (remaining != UINT64_MAX && remaining < (uint64_t)delay) {
+                    delay = (int)remaining;
+                }
+                if (delay > 0) {
+                    sd_sleep_ms(delay);
+                }
             }
+        }
+        if (result == SD_OK && sd_action_timed_out(ctx)) {
+            sd_error_set(&first_err, SD_ECODE_ACTION_TIMEOUT,
+                         "Drag exceeded the action_timeout_ms limit of %d ms.",
+                         ctx->config.action_timeout_ms);
+            result = SD_ERR;
         }
         sd_error_t release_err;
         sd_error_clear(&release_err);
@@ -685,6 +705,13 @@ int sd_mouse_drag(sd_context_t *ctx, int x1, int y1, int x2, int y2, int button,
 
     int result = SD_OK;
     for (int i = 1; i <= steps; i++) {
+        if (sd_action_timed_out(ctx)) {
+            sd_error_set(&first_err, SD_ECODE_ACTION_TIMEOUT,
+                         "Drag exceeded the action_timeout_ms limit of %d ms.",
+                         ctx->config.action_timeout_ms);
+            result = SD_ERR;
+            break;
+        }
         long long px = (long long)x1 + ((long long)(x2 - x1) * i) / steps;
         long long py = (long long)y1 + ((long long)(y2 - y1) * i) / steps;
         sd_error_t move_err;
@@ -695,8 +722,21 @@ int sd_mouse_drag(sd_context_t *ctx, int x1, int y1, int x2, int y2, int button,
             break;
         }
         if (i < steps && step_delay > 0) {
-            sd_sleep_ms(step_delay);
+            int delay = step_delay;
+            uint64_t remaining = sd_action_remaining_ms(ctx);
+            if (remaining != UINT64_MAX && remaining < (uint64_t)delay) {
+                delay = (int)remaining;
+            }
+            if (delay > 0) {
+                sd_sleep_ms(delay);
+            }
         }
+    }
+    if (result == SD_OK && sd_action_timed_out(ctx)) {
+        sd_error_set(&first_err, SD_ECODE_ACTION_TIMEOUT,
+                     "Drag exceeded the action_timeout_ms limit of %d ms.",
+                     ctx->config.action_timeout_ms);
+        result = SD_ERR;
     }
 
     if (pressed) {

@@ -417,6 +417,118 @@ static void test_maximize_minimize(const test_receiver_t *a)
     }
 }
 
+static void test_restore_fullscreen_workspaces(const test_receiver_t *a)
+{
+    char id_hex[64];
+    (void)snprintf(id_hex, sizeof(id_hex), "0x%lx", a->id);
+
+    test_result_t r = test_fossdive(NULL, "--window-fullscreen", id_hex, "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 0);
+    json_object *obj = test_parse_json(&r, "window fullscreen");
+    if (obj != NULL) {
+        CHECK(test_json_success(obj));
+        json_object *win = field(obj, "window");
+        CHECK(field(win, "fullscreen") != NULL && json_object_get_boolean(field(win, "fullscreen")));
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+    settle();
+
+    r = test_fossdive(NULL, "--window-unfullscreen", id_hex, "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 0);
+    obj = test_parse_json(&r, "window unfullscreen");
+    if (obj != NULL) {
+        CHECK(test_json_success(obj));
+        json_object *win = field(obj, "window");
+        CHECK(field(win, "fullscreen") != NULL && !json_object_get_boolean(field(win, "fullscreen")));
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+    settle();
+
+    r = test_fossdive(NULL, "--window-restore", id_hex, "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 0);
+    obj = test_parse_json(&r, "window restore");
+    if (obj != NULL) {
+        CHECK(test_json_success(obj));
+        json_object *win = field(obj, "window");
+        CHECK(field_int(win, "id", (long long)a->id));
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+    settle();
+
+    r = test_fossdive(NULL, "--workspaces", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 0);
+    obj = test_parse_json(&r, "workspaces list");
+    if (obj != NULL) {
+        CHECK(test_json_success(obj));
+        json_object *list = field(obj, "workspaces");
+        CHECK(list != NULL && json_object_is_type(list, json_type_array));
+        if (list != NULL && json_object_is_type(list, json_type_array)) {
+            CHECK(json_object_array_length(list) >= 1);
+        }
+        CHECK(get_int(obj, "count") >= 1);
+        CHECK(get_int(obj, "current") >= 0);
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+
+    r = test_fossdive(NULL, "--workspace-switch", "0", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 0);
+    obj = test_parse_json(&r, "workspace switch");
+    if (obj != NULL) {
+        CHECK(test_json_success(obj));
+        CHECK(field_int(obj, "workspace", 0));
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+
+    r = test_fossdive(NULL, "--workspace-switch", "999", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 2);
+    obj = test_parse_json(&r, "workspace switch invalid");
+    if (obj != NULL) {
+        CHECK(!test_json_success(obj));
+        CHECK_STR(test_error_code(obj), "INVALID_PARAMETER");
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+
+    r = test_fossdive(NULL, "--window-move-to-workspace", id_hex, "0", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 0);
+    obj = test_parse_json(&r, "window move to workspace");
+    if (obj != NULL) {
+        CHECK(test_json_success(obj));
+        CHECK(field_int(obj, "window_id", (long long)a->id));
+        CHECK(field_int(obj, "workspace", 0));
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+
+    r = test_fossdive(NULL, "--wait-window", "FossDive", "--wait-class", "FossDiveReceiver",
+                     "--timeout-ms", "1000", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 0);
+    obj = test_parse_json(&r, "wait window found");
+    if (obj != NULL) {
+        CHECK(test_json_success(obj));
+        json_object *win = field(obj, "window");
+        CHECK(win != NULL);
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+
+    r = test_fossdive(NULL, "--wait-window", "No Such Window Title", "--timeout-ms", "100",
+                     "--interval-ms", "20", "--json", (char *)NULL);
+    CHECK_INT(r.exit_code, 8);
+    obj = test_parse_json(&r, "wait window timeout");
+    if (obj != NULL) {
+        CHECK(!test_json_success(obj));
+        CHECK_STR(test_error_code(obj), "ACTION_TIMEOUT");
+        json_object_put(obj);
+    }
+    test_result_free(&r);
+}
+
 static void test_close(const test_receiver_t *a, const test_receiver_t *b, const char *log_b)
 {
     char b_hex[64];
@@ -528,6 +640,7 @@ int main(void)
     test_focus_and_active(&a, &b);
     test_move_resize(&a, &b);
     test_maximize_minimize(&a);
+    test_restore_fullscreen_workspaces(&a);
     test_close(&a, &b, log_b);
     test_stop_receiver(&a);
     test_stop_receiver(&b);

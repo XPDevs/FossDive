@@ -63,6 +63,15 @@ typedef struct cli_state {
     long long session_timeout;
     bool has_session_idle_timeout;
     long long session_idle_timeout;
+
+    char *second_string;
+    bool has_timeout_ms;
+    long long timeout_ms;
+    bool has_interval_ms;
+    long long interval_ms;
+    bool has_index;
+    long long index;
+    bool fullscreen;
 } cli_state_t;
 
 static void state_free(cli_state_t *state)
@@ -75,6 +84,7 @@ static void state_free(cli_state_t *state)
     free(state->image_format);
     free(state->shot_window);
     free(state->approval);
+    free(state->second_string);
     memset(state, 0, sizeof(*state));
 }
 
@@ -278,7 +288,15 @@ static bool action_accepts_approval(const char *action)
            strcmp(action, "mouse_right_click") == 0 || strcmp(action, "mouse_press") == 0 ||
            strcmp(action, "mouse_scroll") == 0 || strcmp(action, "mouse_drag") == 0 ||
            strcmp(action, "keyboard_type") == 0 || strcmp(action, "keyboard_press") == 0 ||
-           strcmp(action, "keyboard_hold") == 0 || strcmp(action, "keyboard_hotkey") == 0;
+           strcmp(action, "keyboard_hold") == 0 || strcmp(action, "keyboard_hotkey") == 0 ||
+           strcmp(action, "screenshot") == 0 || strcmp(action, "window_focus") == 0 ||
+           strcmp(action, "window_move") == 0 || strcmp(action, "window_resize") == 0 ||
+           strcmp(action, "window_minimize") == 0 || strcmp(action, "window_maximize") == 0 ||
+           strcmp(action, "window_restore") == 0 || strcmp(action, "window_fullscreen") == 0 ||
+           strcmp(action, "window_close") == 0 || strcmp(action, "workspace_switch") == 0 ||
+           strcmp(action, "window_move_to_workspace") == 0 ||
+           strcmp(action, "clipboard_get") == 0 || strcmp(action, "clipboard_set") == 0 ||
+           strcmp(action, "launch_app") == 0 || strcmp(action, "open_url") == 0;
 }
 
 static bool action_is_button_action(const char *action)
@@ -366,19 +384,63 @@ static json_object *build_params(const cli_state_t *state, sd_cli_options_t *opt
         json_object_object_add(p, "combo", sd_json_string(state->string_arg));
     } else if (strcmp(action, "window_info") == 0 || strcmp(action, "window_focus") == 0 ||
                strcmp(action, "window_minimize") == 0 || strcmp(action, "window_maximize") == 0 ||
+               strcmp(action, "window_restore") == 0 || strcmp(action, "window_fullscreen") == 0 ||
                strcmp(action, "window_close") == 0) {
-        json_object_object_add(p, "id", sd_json_string(state->string_arg));
+        json_object_object_add(p, "window_id", sd_json_string(state->string_arg));
         if (strcmp(action, "window_close") == 0 && opts->confirm) {
             json_object_object_add(p, "confirm", json_object_new_boolean(true));
         }
+        if (strcmp(action, "window_fullscreen") == 0) {
+            json_object_object_add(p, "fullscreen", json_object_new_boolean(state->fullscreen));
+        }
     } else if (strcmp(action, "window_move") == 0) {
-        json_object_object_add(p, "id", sd_json_string(state->string_arg));
+        json_object_object_add(p, "window_id", sd_json_string(state->string_arg));
         json_object_object_add(p, "x", json_object_new_int64(state->x));
         json_object_object_add(p, "y", json_object_new_int64(state->y));
     } else if (strcmp(action, "window_resize") == 0) {
-        json_object_object_add(p, "id", sd_json_string(state->string_arg));
+        json_object_object_add(p, "window_id", sd_json_string(state->string_arg));
         json_object_object_add(p, "width", json_object_new_int64(state->width));
         json_object_object_add(p, "height", json_object_new_int64(state->height));
+    } else if (strcmp(action, "window_move_to_workspace") == 0) {
+        json_object_object_add(p, "window_id", sd_json_string(state->string_arg));
+        json_object_object_add(p, "index", json_object_new_int64(state->index));
+    } else if (strcmp(action, "workspace_switch") == 0) {
+        json_object_object_add(p, "index", json_object_new_int64(state->index));
+    } else if (strcmp(action, "clipboard_set") == 0) {
+        json_object_object_add(p, "text",
+                               json_object_new_string(state->typed_text != NULL ? state->typed_text : ""));
+    } else if (strcmp(action, "wait_for_window") == 0) {
+        if (state->string_arg != NULL && state->string_arg[0] != '\0') {
+            json_object_object_add(p, "title", sd_json_string(state->string_arg));
+        }
+        if (state->second_string != NULL && state->second_string[0] != '\0') {
+            json_object_object_add(p, "class", sd_json_string(state->second_string));
+        }
+        if (state->has_timeout_ms) {
+            json_object_object_add(p, "timeout_ms", json_object_new_int64(state->timeout_ms));
+        }
+        if (state->has_interval_ms) {
+            json_object_object_add(p, "interval_ms", json_object_new_int64(state->interval_ms));
+        }
+    } else if (strcmp(action, "wait_for_screen_change") == 0) {
+        if (state->has_region) {
+            json_object *region = json_object_new_object();
+            json_object_object_add(region, "x", json_object_new_int64(state->region_x));
+            json_object_object_add(region, "y", json_object_new_int64(state->region_y));
+            json_object_object_add(region, "width", json_object_new_int64(state->region_w));
+            json_object_object_add(region, "height", json_object_new_int64(state->region_h));
+            json_object_object_add(p, "region", region);
+        }
+        if (state->has_timeout_ms) {
+            json_object_object_add(p, "timeout_ms", json_object_new_int64(state->timeout_ms));
+        }
+        if (state->has_interval_ms) {
+            json_object_object_add(p, "interval_ms", json_object_new_int64(state->interval_ms));
+        }
+    } else if (strcmp(action, "launch_app") == 0) {
+        json_object_object_add(p, "command", sd_json_string(state->string_arg));
+    } else if (strcmp(action, "open_url") == 0) {
+        json_object_object_add(p, "url", sd_json_string(state->string_arg));
     } else if (strcmp(action, "request_permission") == 0) {
         json_object_object_add(p, "reason", sd_json_string(state->string_arg));
     }
@@ -543,6 +605,72 @@ int sd_cli_parse(int argc, char **argv, sd_cli_options_t *opts, sd_error_t *err)
                 goto fail;
             }
             if (begin_command(&state, opts, SD_CLI_ACTION, "request_permission", err) != SD_OK) {
+                goto fail;
+            }
+            store_string(&state.string_arg, value);
+        } else if (strcmp(name, "--clipboard-get") == 0) {
+            NO_INLINE();
+            if (begin_command(&state, opts, SD_CLI_ACTION, "clipboard_get", err) != SD_OK) {
+                goto fail;
+            }
+        } else if (strcmp(name, "--clipboard-set") == 0) {
+            const char *value = take_value(&i, argc, argv, has_inline, inline_val, name, err);
+            if (value == NULL) {
+                goto fail;
+            }
+            if (begin_command(&state, opts, SD_CLI_ACTION, "clipboard_set", err) != SD_OK) {
+                goto fail;
+            }
+            store_string(&state.typed_text, value);
+        } else if (strcmp(name, "--wait-window") == 0) {
+            const char *value = take_value(&i, argc, argv, has_inline, inline_val, name, err);
+            if (value == NULL) {
+                goto fail;
+            }
+            if (begin_command(&state, opts, SD_CLI_ACTION, "wait_for_window", err) != SD_OK) {
+                goto fail;
+            }
+            store_string(&state.string_arg, value);
+        } else if (strcmp(name, "--wait-class") == 0) {
+            const char *value = take_value(&i, argc, argv, has_inline, inline_val, name, err);
+            if (value == NULL) {
+                goto fail;
+            }
+            store_string(&state.second_string, value);
+        } else if (strcmp(name, "--wait-screen-change") == 0) {
+            NO_INLINE();
+            if (begin_command(&state, opts, SD_CLI_ACTION, "wait_for_screen_change", err) != SD_OK) {
+                goto fail;
+            }
+        } else if (strcmp(name, "--timeout-ms") == 0) {
+            const char *value = take_value(&i, argc, argv, has_inline, inline_val, name, err);
+            if (value == NULL ||
+                parse_int_range_value(value, name, 1, 600000, &state.timeout_ms, err) != SD_OK) {
+                goto fail;
+            }
+            state.has_timeout_ms = true;
+        } else if (strcmp(name, "--interval-ms") == 0) {
+            const char *value = take_value(&i, argc, argv, has_inline, inline_val, name, err);
+            if (value == NULL ||
+                parse_int_range_value(value, name, 10, 5000, &state.interval_ms, err) != SD_OK) {
+                goto fail;
+            }
+            state.has_interval_ms = true;
+        } else if (strcmp(name, "--launch-app") == 0) {
+            const char *value = take_value(&i, argc, argv, has_inline, inline_val, name, err);
+            if (value == NULL) {
+                goto fail;
+            }
+            if (begin_command(&state, opts, SD_CLI_ACTION, "launch_app", err) != SD_OK) {
+                goto fail;
+            }
+            store_string(&state.string_arg, value);
+        } else if (strcmp(name, "--open-url") == 0) {
+            const char *value = take_value(&i, argc, argv, has_inline, inline_val, name, err);
+            if (value == NULL) {
+                goto fail;
+            }
+            if (begin_command(&state, opts, SD_CLI_ACTION, "open_url", err) != SD_OK) {
                 goto fail;
             }
             store_string(&state.string_arg, value);
@@ -843,7 +971,8 @@ int sd_cli_parse(int argc, char **argv, sd_cli_options_t *opts, sd_error_t *err)
             }
         } else if (strcmp(name, "--window-info") == 0 || strcmp(name, "--window-focus") == 0 ||
                    strcmp(name, "--window-minimize") == 0 || strcmp(name, "--window-maximize") == 0 ||
-                   strcmp(name, "--window-close") == 0) {
+                   strcmp(name, "--window-restore") == 0 || strcmp(name, "--window-fullscreen") == 0 ||
+                   strcmp(name, "--window-unfullscreen") == 0 || strcmp(name, "--window-close") == 0) {
             const char *value = take_value(&i, argc, argv, has_inline, inline_val, name, err);
             if (value == NULL) {
                 goto fail;
@@ -855,6 +984,14 @@ int sd_cli_parse(int argc, char **argv, sd_cli_options_t *opts, sd_error_t *err)
                 action = "window_minimize";
             } else if (strcmp(name, "--window-maximize") == 0) {
                 action = "window_maximize";
+            } else if (strcmp(name, "--window-restore") == 0) {
+                action = "window_restore";
+            } else if (strcmp(name, "--window-fullscreen") == 0) {
+                action = "window_fullscreen";
+                state.fullscreen = true;
+            } else if (strcmp(name, "--window-unfullscreen") == 0) {
+                action = "window_fullscreen";
+                state.fullscreen = false;
             } else if (strcmp(name, "--window-close") == 0) {
                 action = "window_close";
             }
@@ -893,6 +1030,37 @@ int sd_cli_parse(int argc, char **argv, sd_cli_options_t *opts, sd_error_t *err)
                     goto fail;
                 }
             }
+        } else if (strcmp(name, "--window-move-to-workspace") == 0) {
+            REQUIRE_NO_INLINE_ARGS();
+            if (begin_command(&state, opts, SD_CLI_ACTION, "window_move_to_workspace", err) !=
+                SD_OK) {
+                goto fail;
+            }
+            const char *id_text = take_positional(&i, argc, argv, name, err);
+            if (id_text == NULL) {
+                goto fail;
+            }
+            store_string(&state.string_arg, id_text);
+            const char *index_text = take_positional(&i, argc, argv, name, err);
+            if (index_text == NULL ||
+                parse_int_value(index_text, name, &state.index, err) != SD_OK) {
+                goto fail;
+            }
+            state.has_index = true;
+        } else if (strcmp(name, "--workspaces") == 0) {
+            NO_INLINE();
+            if (begin_command(&state, opts, SD_CLI_ACTION, "workspaces", err) != SD_OK) {
+                goto fail;
+            }
+        } else if (strcmp(name, "--workspace-switch") == 0) {
+            const char *value = take_value(&i, argc, argv, has_inline, inline_val, name, err);
+            if (value == NULL || parse_int_value(value, name, &state.index, err) != SD_OK) {
+                goto fail;
+            }
+            state.has_index = true;
+            if (begin_command(&state, opts, SD_CLI_ACTION, "workspace_switch", err) != SD_OK) {
+                goto fail;
+            }
         } else {
             sd_error_set(err, SD_ECODE_INVALID_ARGUMENTS,
                          "Unknown option '%s'. Run 'fossdive --help' for usage.", arg);
@@ -918,15 +1086,32 @@ int sd_cli_parse(int argc, char **argv, sd_cli_options_t *opts, sd_error_t *err)
     bool is_action = opts->kind == SD_CLI_ACTION;
     const char *action = state.action;
     bool is_screenshot = is_action && strcmp(action, "screenshot") == 0;
+    bool is_wait_screen = is_action && strcmp(action, "wait_for_screen_change") == 0;
+    bool is_wait_window = is_action && strcmp(action, "wait_for_window") == 0;
     if (!is_screenshot &&
         (state.has_output || state.has_image_format || state.has_quality ||
          state.has_compression || state.has_display || state.has_shot_window ||
-         state.has_region || state.has_max_width || state.has_max_height ||
-         state.skip_unchanged)) {
+         state.has_max_width || state.has_max_height || state.skip_unchanged)) {
         sd_error_set(err, SD_ECODE_INVALID_ARGUMENTS,
                      "Screenshot options (--output, --image-format, --quality, --compression, "
-                     "--display, --window, --region, --max-width, --max-height, --skip-unchanged) "
+                     "--display, --window, --max-width, --max-height, --skip-unchanged) "
                      "are only valid with --screenshot.");
+        goto fail;
+    }
+    if (state.has_region && !is_screenshot && !is_wait_screen) {
+        sd_error_set(err, SD_ECODE_INVALID_ARGUMENTS,
+                     "--region is only valid with --screenshot or --wait-screen-change.");
+        goto fail;
+    }
+    if ((state.has_timeout_ms || state.has_interval_ms) && !is_wait_screen && !is_wait_window) {
+        sd_error_set(err, SD_ECODE_INVALID_ARGUMENTS,
+                     "--timeout-ms and --interval-ms are only valid with --wait-window or "
+                     "--wait-screen-change.");
+        goto fail;
+    }
+    if (state.second_string != NULL && !is_wait_window) {
+        sd_error_set(err, SD_ECODE_INVALID_ARGUMENTS,
+                     "--wait-class is only valid with --wait-window.");
         goto fail;
     }
     if (!is_action || !action_is_button_action(action)) {
@@ -947,9 +1132,9 @@ int sd_cli_parse(int argc, char **argv, sd_cli_options_t *opts, sd_error_t *err)
         goto fail;
     }
     if (state.has_approval && !(is_action && action_accepts_approval(action))) {
-        sd_error_set(err, SD_ECODE_INVALID_ARGUMENTS,
-                     "--approval is only valid with mouse click, double-click, right-click, press, "
-                     "scroll or drag and keyboard type, press, hold or hotkey commands.");
+                    sd_error_set(err, SD_ECODE_INVALID_ARGUMENTS,
+                         "--approval is only valid with input, window, workspace, clipboard, "
+                         "screenshot, launch or open-url commands.");
         goto fail;
     }
 

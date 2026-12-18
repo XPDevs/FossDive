@@ -104,6 +104,9 @@ static void print_window_line(FILE *out, json_object *w, const char *prefix)
     if (bool_field(w, "maximized", false)) {
         (void)fprintf(out, " maximized");
     }
+    if (bool_field(w, "fullscreen", false)) {
+        (void)fprintf(out, " fullscreen");
+    }
     (void)fprintf(out, "\n");
 }
 
@@ -129,7 +132,8 @@ static void print_status(FILE *out, json_object *root)
     }
     if (caps != NULL) {
         (void)fprintf(out, "Capabilities: screenshot=%s input=%s relative_mouse=%s window_info=%s "
-                           "window_control=%s window_close=%s virtual_cursor=%s permission_prompt=%s\n",
+                           "window_control=%s window_close=%s virtual_cursor=%s permission_prompt=%s "
+                           "clipboard=%s workspaces=%s launch=%s\n",
                       bool_field(caps, "screenshot", false) ? "yes" : "no",
                       bool_field(caps, "input", false) ? "yes" : "no",
                       bool_field(caps, "relative_mouse", false) ? "yes" : "no",
@@ -137,17 +141,21 @@ static void print_status(FILE *out, json_object *root)
                       bool_field(caps, "window_control", false) ? "yes" : "no",
                       bool_field(caps, "window_close", false) ? "yes" : "no",
                       bool_field(caps, "virtual_cursor", false) ? "yes" : "no",
-                      bool_field(caps, "permission_prompt", false) ? "yes" : "no");
+                      bool_field(caps, "permission_prompt", false) ? "yes" : "no",
+                      bool_field(caps, "clipboard", false) ? "yes" : "no",
+                      bool_field(caps, "workspaces", false) ? "yes" : "no",
+                      bool_field(caps, "launch", false) ? "yes" : "no");
     }
     if (perms != NULL) {
         (void)fprintf(out, "Permissions: input=%s window_control=%s window_close=%s "
-                           "close_confirmation=%s virtual_cursor=%s permission_prompt=%s\n",
+                           "close_confirmation=%s virtual_cursor=%s permission_prompt=%s policy=%s\n",
                       bool_field(perms, "input", false) ? "on" : "off",
                       bool_field(perms, "window_control", false) ? "on" : "off",
                       bool_field(perms, "window_close", false) ? "on" : "off",
                       bool_field(perms, "require_confirmation_close", false) ? "required" : "not required",
                       bool_field(perms, "virtual_cursor", false) ? "on" : "off",
-                      bool_field(perms, "permission_prompt", false) ? "available" : "unavailable");
+                      bool_field(perms, "permission_prompt", false) ? "available" : "unavailable",
+                      str_field(perms, "policy", "standard"));
     }
     print_displays(out, root);
     if (session != NULL && json_object_is_type(session, json_type_object)) {
@@ -268,12 +276,48 @@ void sd_human_print_response(const sd_response_t *resp, FILE *out)
         }
     } else if (strcmp(action, "window_info") == 0 || strcmp(action, "window_focus") == 0 ||
                strcmp(action, "window_move") == 0 || strcmp(action, "window_resize") == 0 ||
-               strcmp(action, "window_minimize") == 0 || strcmp(action, "window_maximize") == 0) {
+               strcmp(action, "window_minimize") == 0 || strcmp(action, "window_maximize") == 0 ||
+               strcmp(action, "window_restore") == 0 || strcmp(action, "window_fullscreen") == 0) {
         print_window_line(out, get_field(root, "window"), "Window: ");
     } else if (strcmp(action, "window_close") == 0) {
         (void)fprintf(out, "Close requested for window 0x%08lx (closed=%s).\n",
                       (unsigned long)int_field(root, "window_id", 0),
                       bool_field(root, "closed", false) ? "true" : "false");
+    } else if (strcmp(action, "clipboard_get") == 0) {
+        (void)fprintf(out, "Clipboard: %s\n", str_field(root, "text", ""));
+    } else if (strcmp(action, "clipboard_set") == 0) {
+        (void)fprintf(out, "Clipboard set: %lld characters (%lld bytes).\n",
+                      int_field(root, "characters", 0), int_field(root, "bytes", 0));
+    } else if (strcmp(action, "wait_for_window") == 0) {
+        print_window_line(out, get_field(root, "window"), "Window found: ");
+    } else if (strcmp(action, "wait_for_screen_change") == 0) {
+        (void)fprintf(out, "Screen changed after %lld ms (%lldx%lld).\n",
+                      int_field(root, "waited_ms", 0), int_field(root, "width", 0),
+                      int_field(root, "height", 0));
+    } else if (strcmp(action, "launch_app") == 0) {
+        (void)fprintf(out, "Launched %s with %lld arguments.\n", str_field(root, "command", ""),
+                      int_field(root, "arguments", 0));
+    } else if (strcmp(action, "open_url") == 0) {
+        (void)fprintf(out, "Opened %s.\n", str_field(root, "url", ""));
+    } else if (strcmp(action, "workspaces") == 0) {
+        json_object *workspaces = get_field(root, "workspaces");
+        size_t count = workspaces != NULL && json_object_is_type(workspaces, json_type_array)
+                           ? json_object_array_length(workspaces)
+                           : 0;
+        (void)fprintf(out, "Workspaces: %zu (current %lld)\n", count,
+                      int_field(root, "current", 0));
+        for (size_t i = 0; i < count; i++) {
+            json_object *item = json_object_array_get_idx(workspaces, i);
+            (void)fprintf(out, "  [%lld] %s%s\n", int_field(item, "index", (long long)i),
+                          str_field(item, "name", ""),
+                          bool_field(item, "current", false) ? " (current)" : "");
+        }
+    } else if (strcmp(action, "workspace_switch") == 0) {
+        (void)fprintf(out, "Switched to workspace %lld.\n", int_field(root, "workspace", 0));
+    } else if (strcmp(action, "window_move_to_workspace") == 0) {
+        (void)fprintf(out, "Moved window 0x%08lx to workspace %lld.\n",
+                      (unsigned long)int_field(root, "window_id", 0),
+                      int_field(root, "workspace", 0));
     } else if (strcmp(action, "emergency_stop") == 0) {
         (void)fprintf(out, "Emergency stop: held inputs released; session closed.\n");
     } else {
