@@ -276,7 +276,16 @@ static int session_wait_exit(test_session_t *s, int timeout_ms)
         if (r == s->pid) {
             s->pid = -1;
             if (WIFEXITED(status)) {
-                return WEXITSTATUS(status);
+                int code = WEXITSTATUS(status);
+                if (code == 1 && s->stderr_path[0] != '\0') {
+                    char *child_err = test_read_file(s->stderr_path);
+                    if (child_err != NULL && child_err[0] != '\0') {
+                        (void)fprintf(stderr, "session exited with code 1; child stderr:\n%s\n",
+                                      child_err);
+                    }
+                    free(child_err);
+                }
+                return code;
             }
             if (WIFSIGNALED(status)) {
                 return 128 + WTERMSIG(status);
