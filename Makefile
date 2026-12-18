@@ -26,12 +26,13 @@ PKG_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(PKGS))
 PKG_LIBS := $(shell $(PKG_CONFIG) --libs $(PKGS)) -lm
 
 # Optional Xft support gives the permission dialog UTF-8 text and scalable fonts.
+# Xft depends on fontconfig; the dialog calls FcFini() at exit.
 XFT_CFLAGS := $(shell $(PKG_CONFIG) --cflags xft 2>/dev/null)
 XFT_LIBS := $(shell $(PKG_CONFIG) --libs xft 2>/dev/null)
 XFT_DEFINE :=
 ifneq ($(strip $(XFT_LIBS)),)
 PKG_CFLAGS += $(XFT_CFLAGS)
-PKG_LIBS += $(XFT_LIBS)
+PKG_LIBS += $(XFT_LIBS) -lfontconfig
 XFT_DEFINE := -DSD_HAVE_XFT
 endif
 

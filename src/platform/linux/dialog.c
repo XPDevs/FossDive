@@ -11,10 +11,12 @@
 #include "x11_internal.h"
 
 #ifdef SD_HAVE_XFT
+#include <fontconfig/fontconfig.h>
 #include <X11/Xft/Xft.h>
 #endif
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define SD_DLG_W 680
@@ -76,6 +78,28 @@ static XFontStruct *dlg_load_font(Display *dpy, const char *const *names, size_t
 }
 
 #ifdef SD_HAVE_XFT
+static bool dlg_xft_fini_registered;
+
+static void dlg_xft_fini(void)
+{
+    FcFini();
+}
+
+/*
+ * Xft initializes fontconfig's global configuration on first use. Release it
+ * before process exit so leak checkers do not report fontconfig's allocations
+ * as leaks. The dialog is single-threaded, so a plain flag is enough.
+ */
+static void dlg_xft_register_fini(void)
+{
+    if (!dlg_xft_fini_registered) {
+        dlg_xft_fini_registered = true;
+        if (atexit(dlg_xft_fini) != 0) {
+            dlg_xft_fini_registered = false;
+        }
+    }
+}
+
 static XftFont *dlg_open_xft_font(Display *dpy, int screen, const char *name, const char *fallback)
 {
     XftFont *font = XftFontOpenName(dpy, screen, name);
@@ -388,6 +412,7 @@ int sd_x11_permission_prompt(sd_context_t *ctx, const char *title, const char *m
 #ifdef SD_HAVE_XFT
     XftFont *xft_title_font = dlg_open_xft_font(dpy, screen, "sans:bold:size=13", "sans-13:bold");
     XftFont *xft_body_font = dlg_open_xft_font(dpy, screen, "sans:size=11", "sans-11");
+    dlg_xft_register_fini();
     bool xft_fonts_ok = xft_title_font != NULL && xft_body_font != NULL;
     if (!xft_fonts_ok) {
         if (xft_title_font != NULL) {
